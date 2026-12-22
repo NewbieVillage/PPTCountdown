@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>PPTCountdown</string>
+    <key>CFBundleDisplayName</key>
+    <string>PPT倒计时</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.pptcountdown</string>
+    <key>CFBundleExecutable</key>
+    <string>pptcountdown</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleGetInfoString</key>
+    <string>PPT倒计时 @VERSION@, 版权所有 © 2026 新手村</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>版权所有 © 2026 新手村</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>PPT倒计时需要读取 Microsoft PowerPoint 的放映状态并在到点时结束放映。</string>
+</dict>
+</plist>

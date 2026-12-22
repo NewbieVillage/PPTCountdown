@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Prepare Release
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches src/version.h
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          VERSION=$(grep '^#define PPTCOUNTDOWN_VERSION_STRING' src/version.h | cut -d '"' -f2)
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match src/version.h ($VERSION)"
+            exit 1
+          fi
+
+      - name: Ensure release exists
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
+
+  build-win:
+    name: Build Windows
+    needs: prepare
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build
+        shell: pwsh
+        env:
+          PT_OUT: ${{ runner.temp }}\ptbuild
+        run: .\scripts\build_win.bat
+
+      - name: Package
+        shell: pwsh
+        env:
+          PT_OUT: ${{ runner.temp }}\ptbuild
+        run: .\scripts\package.bat
+
+      - name: Upload to Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          PT_OUT: ${{ runner.temp }}\ptbuild
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Select-String -Path src/version.h -Pattern 'PPTCOUNTDOWN_VERSION_STRING "([^"]+)"').Matches[0].Groups[1].Value
+          gh release upload "$env:GITHUB_REF_NAME" "$env:PT_OUT\pptcountdown_win_$version.zip" --clobber
+
+  build-mac:
+    name: Build macOS
+    needs: prepare
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: bash
+        env:
+          PT_OUT: ${{ runner.temp }}/ptbuild
+        run: ./scripts/build_mac.sh
+
+      - name: Package
+        shell: bash
+        env:
+          PT_OUT: ${{ runner.temp }}/ptbuild
+        run: ./scripts/package.sh
+
+      - name: Upload to Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          PT_OUT: ${{ runner.temp }}/ptbuild
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep '^#define PPTCOUNTDOWN_VERSION_STRING' src/version.h | cut -d '"' -f2)
+          gh release upload "$GITHUB_REF_NAME" "$PT_OUT/pptcountdown_mac_${VERSION}.zip" --clobber
+
+  publish:
+    name: Publish Checksums
+    needs: [build-win, build-mac]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Generate and upload checksums
+        shell: bash
+        run: |
+          tmp=$(mktemp -d)
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$tmp" --pattern 'pptcountdown_*.zip'
+          cd "$tmp"
+          sha256sum *.zip > checksums.txt
+          cat checksums.txt
+          gh release upload "$GITHUB_REF_NAME" checksums.txt --repo "$GITHUB_REPOSITORY" --clobber

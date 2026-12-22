@@ -1,0 +1,35 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "version.h"
+
+1 RT_MANIFEST "resources/pptcountdown.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION PPTCOUNTDOWN_VERSION_COMMA
+ PRODUCTVERSION PPTCOUNTDOWN_VERSION_COMMA
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS__WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "PPTCountdown"
+            VALUE "FileDescription", "PPT倒计时"
+            VALUE "FileVersion", PPTCOUNTDOWN_VERSION_STRING
+            VALUE "InternalName", "pptcountdown"
+            VALUE "LegalCopyright", "Copyright (c) 2026 新手村"
+            VALUE "OriginalFilename", "pptcountdown.exe"
+            VALUE "ProductName", "PPT倒计时"
+            VALUE "ProductVersion", PPTCOUNTDOWN_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+
