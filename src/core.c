@@ -1,39 +1,22 @@
 #include "core.h"
 #include <stdio.h>
+#include <string.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <mach/mach_time.h>
-#endif
+static CorePlatform g_ops;
 
-static int64_t monotonic_ms(void)
+void core_set_platform(const CorePlatform *ops)
 {
-#ifdef _WIN32
-    static LARGE_INTEGER freq;
-    static bool initialized = false;
-    if (!initialized) {
-        QueryPerformanceFrequency(&freq);
-        initialized = true;
-    }
-    LARGE_INTEGER counter;
-    QueryPerformanceCounter(&counter);
-    return (int64_t)(counter.QuadPart * 1000 / freq.QuadPart);
-#else
-    static mach_timebase_info_data_t timebase;
-    static bool initialized = false;
-    if (!initialized) {
-        mach_timebase_info(&timebase);
-        initialized = true;
-    }
-    uint64_t t = mach_absolute_time();
-    return (int64_t)(t * timebase.numer / timebase.denom / 1000000ULL);
-#endif
+    if (ops) g_ops = *ops;
+}
+
+const CorePlatform *core_platform(void)
+{
+    return &g_ops;
 }
 
 int64_t core_now_ms(void)
 {
-    return monotonic_ms();
+    return g_ops.now_ms ? g_ops.now_ms() : 0;
 }
 
 void settings_defaults(Settings *s)
@@ -58,6 +41,11 @@ void core_init(TimerCore *tc, const Settings *s)
     tc->paused_remaining_ms = 0;
     tc->zero_ms = 0;
     tc->last_display_ms = 0;
+    beepseq_clear(&tc->beepseq);
+    tc->saw_presenter = false;
+    tc->last_show = true;
+    tc->sig_valid = false;
+    memset(&tc->last_sig, 0, sizeof(tc->last_sig));
 }
 
 void core_start(TimerCore *tc, const Settings *s)
@@ -69,6 +57,7 @@ void core_start(TimerCore *tc, const Settings *s)
     tc->deadline_ms = 0;
     tc->paused_remaining_ms = 0;
     tc->zero_ms = 0;
+    beepseq_clear(&tc->beepseq);
 }
 
 void core_reset(TimerCore *tc)
@@ -79,13 +68,14 @@ void core_reset(TimerCore *tc)
     tc->deadline_ms = 0;
     tc->paused_remaining_ms = 0;
     tc->zero_ms = 0;
+    beepseq_clear(&tc->beepseq);
 }
 
 static void core_reach_zero(TimerCore *tc, int64_t now)
 {
     tc->zero_ms = now;
     if (tc->settings.end_action == END_EXIT_SHOW) {
-        platform_exit_slideshow();
+        if (g_ops.exit_slideshow) g_ops.exit_slideshow();
         tc->state = ST_STOPPED;
     } else if (tc->settings.end_action == END_BLINK) {
         tc->state = ST_BLINK;
@@ -116,7 +106,6 @@ bool core_tick(TimerCore *tc, bool slideshow_active, bool foreground)
 
     case ST_RUNNING:
         if (!foreground || !slideshow_active) {
-            /* 离开前台或退出放映都暂停，保留剩余时间 */
             tc->paused_remaining_ms = tc->deadline_ms - now;
             if (tc->paused_remaining_ms < 0) tc->paused_remaining_ms = 0;
             tc->paused = true;
@@ -132,7 +121,6 @@ bool core_tick(TimerCore *tc, bool slideshow_active, bool foreground)
     case ST_PAUSED:
         if (!foreground || !slideshow_active) return false;
         if (tc->negative_mode) {
-            /* 保留负数阶段已消耗的时间 */
             int64_t consumed = 600000 - tc->paused_remaining_ms;
             if (consumed < 0) consumed = 0;
             tc->zero_ms = now - consumed;
@@ -229,7 +217,64 @@ void beepseq_poll(BeepSeq *b)
         int within = b->fired % 3;
         int64_t offset = (int64_t)group * 1000 + (int64_t)within * 200;
         if (elapsed < offset) break;
-        platform_beep();
+        if (g_ops.beep) g_ops.beep();
         b->fired++;
     }
+}
+
+bool core_poll(TimerCore *tc, CoreDisplaySig *sig, bool *changed)
+{
+    bool foreground = g_ops.foreground ? g_ops.foreground() : false;
+    bool running = g_ops.slideshow_active ? g_ops.slideshow_active() : false;
+    if (running) tc->saw_presenter = true;
+
+    if (core_tick(tc, running, foreground))
+        beepseq_start(&tc->beepseq, tc->settings.sound_on);
+    beepseq_poll(&tc->beepseq);
+
+    bool blinking = (tc->state == ST_BLINK && running);
+    bool show = !blinking || ((core_now_ms() / 500) % 2 == 0);
+    bool vis_changed = (show != tc->last_show);
+    tc->last_show = show;
+
+    memset(sig, 0, sizeof(*sig));
+    core_format(tc, sig->text, sizeof(sig->text));
+    sig->opacity = tc->settings.opacity;
+    sig->transparent = tc->settings.transparent_bg || blinking;
+    sig->blink_active = blinking;
+    sig->show = show;
+    memcpy(sig->fg, tc->settings.fg, 3);
+    memcpy(sig->bg, tc->settings.bg, 3);
+
+    bool first = !tc->sig_valid;
+    *changed = first || memcmp(sig, &tc->last_sig, sizeof(*sig)) != 0;
+    if (*changed) {
+        tc->last_sig = *sig;
+        tc->sig_valid = true;
+    }
+    return vis_changed;
+}
+
+bool core_sig_first(const TimerCore *tc)
+{
+    return !tc->sig_valid;
+}
+
+void core_serialize_settings(const Settings *s, char *buf, size_t len)
+{
+    snprintf(buf, len,
+             "duration=%d\n"
+             "bg=%d,%d,%d\n"
+             "fg=%d,%d,%d\n"
+             "transparent=%d\n"
+             "opacity=%d\n"
+             "action=%d\n"
+             "sound=%d\n",
+             s->duration_min,
+             s->bg[0], s->bg[1], s->bg[2],
+             s->fg[0], s->fg[1], s->fg[2],
+             s->transparent_bg ? 1 : 0,
+             s->opacity,
+             (int)s->end_action,
+             s->sound_on ? 1 : 0);
 }

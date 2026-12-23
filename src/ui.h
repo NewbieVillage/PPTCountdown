@@ -28,6 +28,8 @@ NSString *pt_nsstr(PtStrId id);
 #define PT_PRESET_COUNT   6
 #define PT_OP_COUNT       6
 #define PT_ACT_COUNT      3
+#define PT_MENU2_MAX      7
+#define PT_MENU3_MAX      4
 
 typedef struct {
     unsigned char fg[3];
@@ -49,5 +51,36 @@ int pt_menu2_value(int row, int k); /* 时间分钟 / 透明度数值，否则 -
 /* third_kind: 0=数字输入(时间/透明度), 1=配色, 2=提示音 */
 int pt_menu3_count(int third_kind);
 PtStrId pt_menu3_label(int third_kind, int k);
+
+/* 两端共享的数据操作与输入校验 */
+bool ui_parse_custom_int(const char *s, int min, int max, int *out);
+void ui_apply_menu2(Settings *s, int row, int k);
+void ui_apply_menu3(Settings *s, int row, int third_kind, int k, int value);
+void ui_set_bg(Settings *s, const unsigned char rgb[3]);
+void ui_set_fg(Settings *s, const unsigned char rgb[3]);
+
+/* 平台无关的布局度量：平台仅提供字号、标题栏预留宽度和文本宽度测量 */
+typedef struct { double x, y, w, h; } UiBox;
+
+typedef struct {
+    double font_size;
+    double title_extra;                       /* Win: SM_CXSIZE, macOS: 70 */
+    double (*text_width)(const char *utf8);   /* 当前字号下 UTF-8 文本宽度 */
+} UiMetricsOps;
+
+typedef struct {
+    double pad, gap, item_h, row_h, swatch_w, swatch_gap, arrow_w, edit_w;
+    double main_w, main_h;
+    UiBox rows[PT_ROW_COUNT];
+    UiBox b_default, b_ok, b_cancel, b_zh, b_en, b_about;
+    double menu2_w, menu2_h, menu3_w, menu3_h;
+    UiBox menu2_items[PT_MENU2_MAX];
+    UiBox menu3_items[PT_MENU3_MAX];
+} UiLayout;
+
+void ui_layout(UiLayout *m, const Settings *s, int open_row, int third_kind,
+               const UiMetricsOps *ops);
+double ui_btn_width(const UiLayout *m, const UiMetricsOps *ops,
+                    const char *text, bool swatch, bool arrow);
 
 #endif

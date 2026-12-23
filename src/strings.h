@@ -21,6 +21,8 @@
     X(ROW_COLOR,          "配色", "Colors") \
     X(ROW_OPACITY,        "透明度", "Opacity") \
     X(ROW_ACTION,         "到点动作", "End Action") \
+    X(ROW_TIME_FMT,       "%d 分钟（1–240）", "%d min (1–240)") \
+    X(ROW_OPACITY_FMT,    "%d（0–100）", "%d (0–100)") \
     X(DURATION_FMT,       "%d 分钟", "%d min") \
     X(CUSTOM_TRANS_FMT,   "自定义透明 (%d,%d,%d)", "Custom transparent (%d,%d,%d)") \
     X(CUSTOM_BG_FMT,      "自定义背景 (%d,%d,%d)", "Custom background (%d,%d,%d)") \

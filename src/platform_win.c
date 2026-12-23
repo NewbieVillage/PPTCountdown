@@ -8,7 +8,6 @@
 
 #include "core.h"
 #include "version.h"
-
 #include "ui.h"
 
 #include <windows.h>
@@ -20,6 +19,15 @@
 #include <string.h>
 #include <wchar.h>
 #include <wctype.h>
+
+#define IDM_SETTINGS      2001
+#define IDM_RESET         2002
+#define IDM_EXIT          2003
+#define ID_EDIT           5001
+
+#define OVERLAY_H         72
+#define OVERLAY_KEY       RGB(2, 3, 4)
+#define PRESET_COUNT      PT_PRESET_COUNT
 
 static int pt_wcsicmp(const wchar_t *a, const wchar_t *b)
 {
@@ -33,33 +41,11 @@ static int pt_wcsicmp(const wchar_t *a, const wchar_t *b)
     return (int)*a - (int)*b;
 }
 
-static int pt_wtoi(const wchar_t *s)
-{
-    int value = 0;
-    int negative = 0;
-    if (*s == L'-') { negative = 1; s++; }
-    while (*s >= L'0' && *s <= L'9') {
-        value = value * 10 + (*s - L'0');
-        if (value > 100000) return negative ? -100000 : 100000;
-        s++;
-    }
-    return negative ? -value : value;
-}
-
-#define IDM_SETTINGS      2001
-#define IDM_RESET         2002
-#define IDM_EXIT          2003
-
-#define OVERLAY_H         72
-static int g_overlay_w = 200;
-#define OVERLAY_KEY       RGB(2, 3, 4)
-
-#define PRESET_COUNT PT_PRESET_COUNT
-
 static HINSTANCE g_hinst;
+static int g_overlay_w = 200;
 static TimerCore g_timer;
 static Settings g_settings;
-static BeepSeq g_beepseq;
+static Settings g_draft;
 static HWND g_hwnd[2];
 static int g_hwnd_count;
 static int g_right_margin = 8;
@@ -70,23 +56,20 @@ static POINT g_drag_start;
 static POINT g_win_start;
 static IDispatch *g_ppt_app;
 static IDispatch *g_wps_app;
-static BOOL g_saw_presenter = FALSE;
 static HWND g_slideshow_hwnd;
-static BOOL g_blink_on = TRUE;
 static BOOL g_blink_active = FALSE;
 
-typedef struct {
-    char text[32];
-    int opacity;
-    BOOL transparent;
-    BOOL blink_active;
-    BOOL show;
-    unsigned char fg[3];
-    unsigned char bg[3];
-} OverlaySig;
-
-static OverlaySig g_last_sig;
-static BOOL g_sig_valid = FALSE;
+static UiLayout g_ui;
+static int g_openRow = -1;
+static int g_openLevel = 0;
+static int g_thirdKind = 0;
+static BOOL g_modal_done = FALSE;
+static BOOL g_modal_ok = FALSE;
+static BOOL g_modal_quit = FALSE;
+static HWND g_main_hwnd;
+static HWND g_menu2_hwnd;
+static HWND g_menu3_hwnd;
+static HWND g_num_edit;
 
 static void win_cleanup(void);
 static void show_about(HWND parent);
@@ -112,24 +95,20 @@ static void temp_path(wchar_t *buf, size_t len)
     swprintf(buf, len, L"%spptcountdown_%lu.ini", dir, (unsigned long)GetCurrentProcessId());
 }
 
-static void write_temp(const Settings *s)
+static void win_temp_write(const Settings *s)
 {
     wchar_t path[MAX_PATH];
     temp_path(path, MAX_PATH);
     if (path[0] == 0) return;
     FILE *f = _wfopen(path, L"w");
     if (!f) return;
-    fwprintf(f, L"duration=%d\n", s->duration_min);
-    fwprintf(f, L"bg=%d,%d,%d\n", s->bg[0], s->bg[1], s->bg[2]);
-    fwprintf(f, L"fg=%d,%d,%d\n", s->fg[0], s->fg[1], s->fg[2]);
-    fwprintf(f, L"transparent=%d\n", s->transparent_bg ? 1 : 0);
-    fwprintf(f, L"opacity=%d\n", s->opacity);
-    fwprintf(f, L"action=%d\n", (int)s->end_action);
-    fwprintf(f, L"sound=%d\n", s->sound_on ? 1 : 0);
+    char buf[256];
+    core_serialize_settings(s, buf, sizeof(buf));
+    fputs(buf, f);
     fclose(f);
 }
 
-static void remove_temp(void)
+static void win_temp_remove(void)
 {
     wchar_t path[MAX_PATH];
     temp_path(path, MAX_PATH);
@@ -381,12 +360,46 @@ static BOOL window_slideshow_running(void)
     return g_slideshow_hwnd != NULL;
 }
 
-void platform_beep(void)
+/* ---------- 平台适配回调：只做系统调用，业务规则全部在 core.c / ui.c ---------- */
+
+static int64_t win_now_ms(void)
+{
+    static LARGE_INTEGER freq;
+    static BOOL initialized = FALSE;
+    if (!initialized) {
+        QueryPerformanceFrequency(&freq);
+        initialized = TRUE;
+    }
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return (int64_t)(counter.QuadPart * 1000 / freq.QuadPart);
+}
+
+static bool win_foreground(void)
+{
+    return foreground_is_presenter() ? true : false;
+}
+
+static bool win_slideshow_active(void)
+{
+    if (!foreground_is_presenter()) return false;
+    BOOL by_window = window_slideshow_running();
+    IDispatch *app = connect_app();
+    BOOL by_com = (app && com_slideshow_running(app));
+    return (by_window || by_com) ? true : false;
+}
+
+static bool win_presenter_exists(void)
+{
+    return presenter_process_exists() ? true : false;
+}
+
+static void win_beep(void)
 {
     MessageBeep(MB_ICONEXCLAMATION);
 }
 
-void platform_exit_slideshow(void)
+static void win_exit_slideshow(void)
 {
     IDispatch *app = connect_app();
     if (app) {
@@ -403,6 +416,66 @@ void platform_exit_slideshow(void)
     }
 }
 
+static int ui_font_px_value(void)
+{
+    NONCLIENTMETRICS ncm;
+    memset(&ncm, 0, sizeof(ncm));
+    ncm.cbSize = sizeof(ncm);
+    int px = 20;
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
+        int cap = ncm.lfCaptionFont.lfHeight;
+        if (cap < 0) cap = -cap;
+        if (cap > px) px = cap;
+    }
+    return px;
+}
+
+static HFONT ui_font(void)
+{
+    return CreateFontW(-ui_font_px_value(), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                       DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei");
+}
+
+static int ui_text_w(const wchar_t *s)
+{
+    HDC dc = GetDC(NULL);
+    HFONT f = ui_font();
+    HFONT old = (HFONT)SelectObject(dc, f);
+    SIZE sz;
+    GetTextExtentPoint32W(dc, s, (int)wcslen(s), &sz);
+    SelectObject(dc, old);
+    DeleteObject(f);
+    ReleaseDC(NULL, dc);
+    return sz.cx;
+}
+
+static double win_text_width(const char *utf8)
+{
+    wchar_t buf[256];
+    int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, buf, 256);
+    if (n <= 0) return 0;
+    buf[255] = 0;
+    return ui_text_w(buf);
+}
+
+static CorePlatform g_core_ops = {
+    win_now_ms, win_foreground, win_slideshow_active, win_presenter_exists,
+    win_beep, win_exit_slideshow, win_temp_write, win_temp_remove
+};
+
+static UiMetricsOps g_ui_ops = { 0, 0, win_text_width };
+
+static void refresh_layout(void)
+{
+    g_ui_ops.font_size = ui_font_px_value();
+    g_ui_ops.title_extra = GetSystemMetrics(SM_CXSIZE);
+    ui_layout(&g_ui, &g_draft, g_openRow, g_thirdKind, &g_ui_ops);
+}
+
+/* ---------- 悬浮窗 ---------- */
+
 static int overlay_width(void)
 {
     HDC dc = GetDC(NULL);
@@ -412,7 +485,6 @@ static int overlay_width(void)
                              FIXED_PITCH | FF_MODERN, L"Consolas");
     HFONT old = (HFONT)SelectObject(dc, font);
     SIZE sz;
-    /* 取可能出现的最长时间串，含 4 小时与负数下限 */
     GetTextExtentPoint32W(dc, L"4:00:00", 7, &sz);
     SelectObject(dc, old);
     DeleteObject(font);
@@ -468,6 +540,36 @@ static void show_about(HWND parent)
     MessageBoxW(parent, text, pt_wstr(PT_ID_ABOUT_TITLE), MB_OK | MB_ICONINFORMATION);
 }
 
+static BOOL CALLBACK monitor_enum(HMONITOR mon, HDC hdc, LPRECT rect, LPARAM data)
+{
+    (void)hdc; (void)rect; (void)data;
+    if (g_hwnd_count >= 2) return TRUE;
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    HWND hw = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                              L"PPTCountdown", L"", WS_POPUP,
+                              mi.rcMonitor.right - g_right_margin - g_overlay_w,
+                              mi.rcMonitor.top + g_top_margin, g_overlay_w, OVERLAY_H,
+                              NULL, NULL, g_hinst, NULL);
+    if (hw) {
+        SetLayeredWindowAttributes(hw,
+            g_timer.settings.transparent_bg ? OVERLAY_KEY : 0,
+            (BYTE)(g_timer.settings.opacity * 255 / 100),
+            g_timer.settings.transparent_bg ? (LWA_COLORKEY | LWA_ALPHA) : LWA_ALPHA);
+        SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        ShowWindow(hw, SW_SHOWNOACTIVATE);
+        g_hwnd[g_hwnd_count++] = hw;
+    }
+    return TRUE;
+}
+
+static void create_overlays(void)
+{
+    EnumDisplayMonitors(NULL, NULL, monitor_enum, 0);
+}
+
 static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -487,7 +589,6 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         MultiByteToWideChar(CP_ACP, 0, buf, -1, wbuf, 32);
         int h = rc.bottom - rc.top;
         if (h < 8) h = 8;
-        /* Consolas 等宽字体：数字宽度恒定，计时过程不左右移动 */
         HFONT font = CreateFontW(-h, 0, 0, 0, FW_BOLD, 0, 0, 0,
                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                  CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
@@ -496,12 +597,9 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SIZE sz;
         GetTextExtentPoint32W(dc, wbuf, (int)wcslen(wbuf), &sz);
         int tx = (rc.left + rc.right - (int)sz.cx) / 2;
-        int ty = (rc.top + rc.bottom - (int)sz.cy) / 2;
         if (tx < 2) tx = 2;
-        if (ty < 2) ty = 2;
 
         if (blink) {
-            /* 闪烁红底只覆盖数字宽度 + 少量留白，其余保持键色透明 */
             HBRUSH key = CreateSolidBrush(OVERLAY_KEY);
             FillRect(dc, &rc, key);
             DeleteObject(key);
@@ -519,23 +617,20 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, fg);
-        if (transparent || blink) {
-            if (transparent) {
-                COLORREF outline = (GetRValue(fg) + GetGValue(fg) + GetBValue(fg)) > 380
-                                   ? RGB(0, 0, 0) : RGB(255, 255, 255);
-                SetTextColor(dc, outline);
-                for (int ox = -2; ox <= 2; ox++) {
-                    for (int oy = -2; oy <= 2; oy++) {
-                        if (ox * ox + oy * oy > 4) continue;
-                        TextOutW(dc, tx + ox, ty + oy, wbuf, (int)wcslen(wbuf));
-                    }
+        if (transparent) {
+            COLORREF outline = (GetRValue(fg) + GetGValue(fg) + GetBValue(fg)) > 380
+                               ? RGB(0, 0, 0) : RGB(255, 255, 255);
+            SetTextColor(dc, outline);
+            for (int ox = -2; ox <= 2; ox++) {
+                for (int oy = -2; oy <= 2; oy++) {
+                    if (ox * ox + oy * oy > 4) continue;
+                    RECT tr = { rc.left + ox, rc.top + oy, rc.right + ox, rc.bottom + oy };
+                    DrawTextW(dc, wbuf, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
-                SetTextColor(dc, fg);
             }
-            TextOutW(dc, tx, ty, wbuf, (int)wcslen(wbuf));
-        } else {
-            DrawTextW(dc, wbuf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SetTextColor(dc, fg);
         }
+        DrawTextW(dc, wbuf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, old);
         DeleteObject(font);
         EndPaint(hwnd, &ps);
@@ -582,7 +677,7 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case IDM_SETTINGS:
             if (show_settings()) {
                 core_start(&g_timer, &g_settings);
-                write_temp(&g_timer.settings);
+                g_core_ops.temp_write(&g_timer.settings);
             }
             return 0;
         case IDM_RESET:
@@ -600,82 +695,14 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 }
 
-static BOOL CALLBACK monitor_enum(HMONITOR mon, HDC hdc, LPRECT rect, LPARAM data)
-{
-    (void)hdc; (void)rect; (void)data;
-    if (g_hwnd_count >= 2) return TRUE;
-    MONITORINFO mi;
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(mon, &mi);
-    HWND hw = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                              L"PPTCountdown", L"", WS_POPUP,
-                              mi.rcMonitor.right - g_right_margin - g_overlay_w,
-                              mi.rcMonitor.top + g_top_margin, g_overlay_w, OVERLAY_H,
-                              NULL, NULL, g_hinst, NULL);
-    if (hw) {
-        SetLayeredWindowAttributes(hw,
-            g_timer.settings.transparent_bg ? OVERLAY_KEY : 0,
-            (BYTE)(g_timer.settings.opacity * 255 / 100),
-            g_timer.settings.transparent_bg ? (LWA_COLORKEY | LWA_ALPHA) : LWA_ALPHA);
-        SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        ShowWindow(hw, SW_SHOWNOACTIVATE);
-        g_hwnd[g_hwnd_count++] = hw;
-    }
-    return TRUE;
-}
+/* ---------- 设置界面 ---------- */
 
-static void create_overlays(void)
-{
-    EnumDisplayMonitors(NULL, NULL, monitor_enum, 0);
-}
-
-/* 逐级向右展开的设置界面：尺寸全部由字体度量与文本实测宽度推导 */
-/* 字号由系统标题栏字体度量派生，见 ui_font_px_value() */
-#define ID_EDIT       5001
-
-typedef struct {
-    int x, y, w, h;
-} Box;
-
-typedef struct {
-    int pad;
-    int gap;
-    int item_h;
-    int row_h;
-    int swatch_w;
-    int swatch_gap;
-    int arrow_w;
-    int edit_w;
-    Box rows[4];
-    Box b_default, b_about, b_zh, b_en, b_ok, b_cancel;
-    int main_w, main_h;
-    int menu2_w, menu2_h;
-    int menu3_w, menu3_h;
-} UiMetrics;
-
-static UiMetrics g_ui;
-static Settings g_draft;
-static int g_openRow = -1;
-static int g_openLevel = 0;
-static int g_thirdKind = 0;
-static BOOL g_modal_done = FALSE;
-static BOOL g_modal_ok = FALSE;
-static BOOL g_modal_quit = FALSE;
-static HWND g_main_hwnd;
-static HWND g_menu2_hwnd;
-static HWND g_menu3_hwnd;
-static HWND g_num_edit;
-
-static BOOL in_box(Box b, int x, int y)
-{
-    return x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
-}
-
-static const wchar_t *row_title(int row)
-{
-    return pt_wstr(pt_row_title(row));
-}
+static const wchar_t *row_title(int row) { return pt_wstr(pt_row_title(row)); }
+static const wchar_t *menu2_text(int row, int k) { return pt_wstr(pt_menu2_label(row, k)); }
+static BOOL menu2_selected(int row, int k) { return pt_menu2_selected(row, k, &g_draft) ? TRUE : FALSE; }
+static BOOL menu2_has_child(int row, int k) { return pt_menu2_has_child(row, k) ? TRUE : FALSE; }
+static int menu3_count(void) { return pt_menu3_count(g_thirdKind); }
+static const wchar_t *menu3_text(int k) { return pt_wstr(pt_menu3_label(g_thirdKind, k)); }
 
 static void row_value(int row, wchar_t *out, size_t len)
 {
@@ -685,213 +712,30 @@ static void row_value(int row, wchar_t *out, size_t len)
     out[len - 1] = 0;
 }
 
-static int menu2_count(int row) { return pt_menu2_count(row); }
-static const wchar_t *menu2_text(int row, int k) { return pt_wstr(pt_menu2_label(row, k)); }
-static BOOL menu2_selected(int row, int k) { return pt_menu2_selected(row, k, &g_draft) ? TRUE : FALSE; }
-static BOOL menu2_has_child(int row, int k) { return pt_menu2_has_child(row, k) ? TRUE : FALSE; }
-static int menu3_count(void) { return pt_menu3_count(g_thirdKind); }
-static const wchar_t *menu3_text(int k) { return pt_wstr(pt_menu3_label(g_thirdKind, k)); }
-
-static int ui_font_px_value(void)
+static BOOL in_box(UiBox b, int x, int y)
 {
-    NONCLIENTMETRICS ncm;
-    memset(&ncm, 0, sizeof(ncm));
-    ncm.cbSize = sizeof(ncm);
-    int px = 20;
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
-        int cap = ncm.lfCaptionFont.lfHeight;
-        if (cap < 0) cap = -cap;
-        /* 与标题栏"PPT倒计时"字号一致，不低于 20px */
-        if (cap > px) px = cap;
-    }
-    return px;
+    return x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
 }
 
-static HFONT ui_font(void)
-{
-    return CreateFontW(-ui_font_px_value(), 0, 0, 0, FW_NORMAL, 0, 0, 0,
-                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                       CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                       DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei");
-}
-
-static int ui_text_w(const wchar_t *s)
-{
-    HDC dc = GetDC(NULL);
-    HFONT f = ui_font();
-    HFONT old = (HFONT)SelectObject(dc, f);
-    SIZE sz;
-    GetTextExtentPoint32W(dc, s, (int)wcslen(s), &sz);
-    SelectObject(dc, old);
-    DeleteObject(f);
-    ReleaseDC(NULL, dc);
-    return sz.cx;
-}
-
-static int ui_btn_w(const UiMetrics *m, const wchar_t *s, BOOL swatch, BOOL arrow)
-{
-    int w = ui_text_w(s) + 2 * m->pad + 2;
-    if (swatch) w += m->swatch_w + m->swatch_gap;
-    if (arrow) w += m->arrow_w;
-    return w;
-}
-
-static void ui_metrics(UiMetrics *m)
-{
-    m->pad = (ui_font_px_value() * 2) / 5;
-    m->gap = (ui_font_px_value() * 1) / 5;
-    if (m->gap < 2) m->gap = 2;
-    m->item_h = ui_font_px_value() + 2 * m->gap + 2;
-    m->row_h = m->item_h + m->gap / 2;
-    m->swatch_w = (ui_font_px_value() * 17) / 20;
-    m->swatch_gap = m->pad / 2;
-    m->arrow_w = (ui_font_px_value() * 7) / 10;
-    m->edit_w = ui_text_w(L"888") + 12; /* 最多 3 位数字 + 边框内留白 */
-
-    wchar_t line[128];
-    int need_w = 0;
-    for (int i = 0; i < 4; i++) {
-        wchar_t val[96];
-        row_value(i, val, 96);
-        swprintf(line, 128, pt_wstr(PT_ID_ROW_FMT), row_title(i), val);
-        int rw = ui_btn_w(m, line, FALSE, FALSE);
-        if (rw > need_w) need_w = rw;
-    }
-    int w1 = ui_btn_w(m, pt_wstr(PT_ID_BTN_DEFAULT), FALSE, FALSE);
-    int w2 = ui_btn_w(m, pt_wstr(PT_ID_BTN_OK), FALSE, FALSE);
-    int w3 = ui_btn_w(m, pt_wstr(PT_ID_BTN_EXIT), FALSE, FALSE);
-    int bottom_need = w1 + w2 + w3 + 2 * m->gap;
-    if (bottom_need > need_w) need_w = bottom_need;
-    int aw = ui_btn_w(m, pt_wstr(PT_ID_BTN_ABOUT), FALSE, FALSE);
-    int zw = ui_btn_w(m, pt_wstr(PT_ID_BTN_ZH), FALSE, FALSE);
-    int ew = ui_btn_w(m, pt_wstr(PT_ID_BTN_EN), FALSE, FALSE);
-    int foot_need = aw + zw + ew + 2 * m->gap;
-    if (foot_need > need_w) need_w = foot_need;
-    int cap_min = 80 + GetSystemMetrics(SM_CXSIZE) + 2 * m->pad;
-    if (cap_min > need_w) need_w = cap_min;
-    m->main_w = need_w + 2 * m->pad;
-
-    int y = m->pad;
-    for (int i = 0; i < 4; i++) {
-        m->rows[i].x = m->pad;
-        m->rows[i].y = y;
-        m->rows[i].w = m->main_w - 2 * m->pad;
-        m->rows[i].h = m->row_h;
-        y += m->row_h + m->gap;
-    }
-    int avail = m->main_w - 2 * m->pad - 2 * m->gap;
-    int total = w1 + w2 + w3;
-    if (total > avail) {
-        w1 = w1 * avail / total;
-        w2 = w2 * avail / total;
-        w3 = avail - w1 - w2;
-    } else {
-        int extra = (avail - total) / 3;
-        w1 += extra; w2 += extra; w3 = avail - w1 - w2;
-    }
-    m->b_default.x = m->pad;
-    m->b_default.y = y;
-    m->b_default.w = w1;
-    m->b_default.h = m->item_h;
-    m->b_ok.x = m->pad + w1 + m->gap;
-    m->b_ok.y = y;
-    m->b_ok.w = w2;
-    m->b_ok.h = m->item_h;
-    m->b_cancel.x = m->b_ok.x + w2 + m->gap;
-    m->b_cancel.y = y;
-    m->b_cancel.w = w3;
-    m->b_cancel.h = m->item_h;
-    y += m->item_h + m->gap;
-    int foot_x = (m->main_w - foot_need) / 2;
-    m->b_zh.x = foot_x;
-    m->b_zh.y = y;
-    m->b_zh.w = zw;
-    m->b_zh.h = m->item_h;
-    m->b_en.x = m->b_zh.x + zw + m->gap;
-    m->b_en.y = y;
-    m->b_en.w = ew;
-    m->b_en.h = m->item_h;
-    m->b_about.x = m->b_en.x + ew + m->gap;
-    m->b_about.y = y;
-    m->b_about.w = aw;
-    m->b_about.h = m->item_h;
-    m->main_h = y + m->item_h + m->pad;
-
-    int m2w = 0;
-    if (g_openRow >= 0) {
-        int n = menu2_count(g_openRow);
-        for (int k = 0; k < n; k++) {
-            wchar_t label[64];
-            swprintf(label, 64, L"%s%s", menu2_text(g_openRow, k),
-                     menu2_has_child(g_openRow, k) ? L" ▸" : L"");
-            int iw = ui_btn_w(m, label, g_openRow == 1 && k < PRESET_COUNT,
-                              menu2_has_child(g_openRow, k));
-            if (iw > m2w) m2w = iw;
-        }
-        m->menu2_h = 2 * m->pad + n * m->item_h + (n - 1) * m->gap
-                     + (g_openRow == 3 ? m->gap + 2 : 0);
-    } else m->menu2_h = 0;
-    m->menu2_w = m2w + 2 * m->pad;
-
-    int m3w = 0;
-    if (g_thirdKind == 0) {
-        m3w = m->edit_w + m->gap + ui_btn_w(m, pt_wstr(PT_ID_CONFIRM_NUM), FALSE, FALSE);
-    } else {
-        int n = menu3_count();
-        for (int k = 0; k < n; k++) {
-            int iw = ui_btn_w(m, menu3_text(k), FALSE, FALSE);
-            if (iw > m3w) m3w = iw;
-        }
-    }
-    m->menu3_w = m3w + 2 * m->pad;
-    m->menu3_h = 2 * m->pad + menu3_count() * m->item_h
-                 + (menu3_count() - 1) * m->gap;
-}
-
-static Box ui_menu2_item(const UiMetrics *m, int k)
-{
-    Box b;
-    b.x = m->pad;
-    b.y = m->pad + k * (m->item_h + m->gap);
-    b.w = m->menu2_w - 2 * m->pad;
-    b.h = m->item_h;
-    return b;
-}
-
-static Box ui_menu3_item(const UiMetrics *m, int k)
-{
-    Box b;
-    b.x = m->pad;
-    b.y = m->pad + k * (m->item_h + m->gap);
-    b.w = m->menu3_w - 2 * m->pad;
-    b.h = m->item_h;
-    if (g_thirdKind == 0 && k == 0) {
-        int cw = ui_btn_w(m, pt_wstr(PT_ID_CONFIRM_NUM), FALSE, FALSE);
-        b.x = m->menu3_w - m->pad - cw;
-        b.w = cw;
-    }
-    return b;
-}
-
-static void draw_btn(HDC dc, const UiMetrics *m, Box b, const wchar_t *text,
+static void draw_btn(HDC dc, UiBox b, const wchar_t *text,
                      BOOL selected, const unsigned char *swatch_fg)
 {
-    RECT r = { b.x, b.y, b.x + b.w, b.y + b.h };
+    RECT r = { (int)b.x, (int)b.y, (int)(b.x + b.w), (int)(b.y + b.h) };
     HBRUSH br = CreateSolidBrush(selected ? RGB(32, 96, 200) : RGB(242, 242, 242));
     FillRect(dc, &r, br);
     DeleteObject(br);
     DrawEdge(dc, &r, selected ? BDR_SUNKENOUTER : BDR_RAISEDOUTER, BF_RECT);
 
-    int tx = b.x + m->pad;
+    int tx = (int)(b.x + g_ui.pad);
     if (swatch_fg) {
-        int sy = b.y + m->gap;
-        int sh = b.h - 2 * m->gap;
-        RECT sw = { tx, sy, tx + m->swatch_w, sy + sh };
+        int sy = (int)(b.y + g_ui.gap);
+        int sh = (int)(b.h - 2 * g_ui.gap);
+        RECT sw = { tx, sy, tx + (int)g_ui.swatch_w, sy + sh };
         HBRUSH sf = CreateSolidBrush(rgbref(swatch_fg));
         FillRect(dc, &sw, sf);
         DeleteObject(sf);
         DrawEdge(dc, &sw, BDR_RAISEDOUTER, BF_RECT);
-        tx += m->swatch_w + m->swatch_gap;
+        tx += (int)(g_ui.swatch_w + g_ui.swatch_gap);
     }
     r.left = tx;
     HFONT font = ui_font();
@@ -910,7 +754,7 @@ static void close_menus(void)
     if (g_menu2_hwnd) ShowWindow(g_menu2_hwnd, SW_HIDE);
     if (g_menu3_hwnd) ShowWindow(g_menu3_hwnd, SW_HIDE);
     if (g_num_edit) ShowWindow(g_num_edit, SW_HIDE);
-    ui_metrics(&g_ui);
+    refresh_layout();
     InvalidateRect(g_main_hwnd, NULL, TRUE);
 }
 
@@ -920,16 +764,15 @@ static void show_menu2(int row)
     g_openLevel = 1;
     if (g_menu3_hwnd) ShowWindow(g_menu3_hwnd, SW_HIDE);
     if (g_num_edit) ShowWindow(g_num_edit, SW_HIDE);
-    ui_metrics(&g_ui);
+    refresh_layout();
 
     RECT mr;
     GetWindowRect(g_main_hwnd, &mr);
     POINT origin = { 0, 0 };
     ClientToScreen(g_main_hwnd, &origin);
-    int sy = origin.y + g_ui.rows[row].y - g_ui.pad;
-    int sx = mr.right - 2;
-    SetWindowPos(g_menu2_hwnd, NULL, sx, sy, g_ui.menu2_w, g_ui.menu2_h,
-                 SWP_NOACTIVATE);
+    int sy = origin.y + (int)g_ui.rows[row].y - (int)g_ui.pad;
+    SetWindowPos(g_menu2_hwnd, NULL, mr.right - 2, sy,
+                 (int)g_ui.menu2_w, (int)g_ui.menu2_h, SWP_NOACTIVATE);
     ShowWindow(g_menu2_hwnd, SW_SHOWNA);
     InvalidateRect(g_menu2_hwnd, NULL, TRUE);
     InvalidateRect(g_main_hwnd, NULL, TRUE);
@@ -938,20 +781,20 @@ static void show_menu2(int row)
 static void show_menu3(int item)
 {
     g_openLevel = 2;
-    ui_metrics(&g_ui);
+    refresh_layout();
     RECT r2;
     GetWindowRect(g_menu2_hwnd, &r2);
-    Box ib = ui_menu2_item(&g_ui, item);
+    UiBox ib = g_ui.menu2_items[item];
     int sx = r2.right - 2;
-    int sy = r2.top + ib.y;
-    SetWindowPos(g_menu3_hwnd, NULL, sx, sy, g_ui.menu3_w, g_ui.menu3_h,
-                 SWP_NOACTIVATE);
+    int sy = r2.top + (int)ib.y;
+    SetWindowPos(g_menu3_hwnd, NULL, sx, sy,
+                 (int)g_ui.menu3_w, (int)g_ui.menu3_h, SWP_NOACTIVATE);
     ShowWindow(g_menu3_hwnd, SW_SHOWNA);
     if (g_thirdKind == 0) {
-        Box eb = ui_menu3_item(&g_ui, 0);
+        UiBox eb = g_ui.menu3_items[0];
         ShowWindow(g_num_edit, SW_SHOW);
-        SetWindowPos(g_num_edit, NULL, g_ui.pad, eb.y,
-                     g_ui.edit_w, g_ui.item_h, SWP_NOACTIVATE);
+        SetWindowPos(g_num_edit, NULL, (int)g_ui.pad, (int)eb.y,
+                     (int)g_ui.edit_w, (int)g_ui.item_h, SWP_NOACTIVATE);
         wchar_t buf[32];
         swprintf(buf, 32, L"%d", g_openRow == 0 ? g_draft.duration_min : g_draft.opacity);
         SetWindowTextW(g_num_edit, buf);
@@ -961,6 +804,19 @@ static void show_menu3(int item)
         ShowWindow(g_num_edit, SW_HIDE);
     }
     InvalidateRect(g_menu3_hwnd, NULL, TRUE);
+}
+
+static void apply_lang(PtLang lang)
+{
+    pt_set_lang(lang);
+    close_menus();
+    /* main_w/main_h 是客户区尺寸，需换算为含标题栏与边框的窗口外框尺寸 */
+    LONG style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    RECT wr = { 0, 0, (int)g_ui.main_w, (int)g_ui.main_h };
+    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    SetWindowPos(g_main_hwnd, NULL, 0, 0, wr.right - wr.left, wr.bottom - wr.top,
+                 SWP_NOMOVE | SWP_NOZORDER);
+    InvalidateRect(g_main_hwnd, NULL, TRUE);
 }
 
 static void main_paint(HWND hwnd)
@@ -973,29 +829,19 @@ static void main_paint(HWND hwnd)
     FillRect(dc, &cr, bg);
     DeleteObject(bg);
 
-    for (int i = 0; i < 4; i++) {
-        wchar_t val[96];
+    for (int i = 0; i < PT_ROW_COUNT; i++) {
+        wchar_t val[96], line[128];
         row_value(i, val, 96);
-        wchar_t line[128];
         swprintf(line, 128, pt_wstr(PT_ID_ROW_FMT), row_title(i), val);
-        draw_btn(dc, &g_ui, g_ui.rows[i], line, g_openRow == i, NULL);
+        draw_btn(dc, g_ui.rows[i], line, g_openRow == i, NULL);
     }
-    draw_btn(dc, &g_ui, g_ui.b_default, pt_wstr(PT_ID_BTN_DEFAULT), FALSE, NULL);
-    draw_btn(dc, &g_ui, g_ui.b_ok, pt_wstr(PT_ID_BTN_OK), TRUE, NULL);
-    draw_btn(dc, &g_ui, g_ui.b_cancel, pt_wstr(PT_ID_BTN_EXIT), FALSE, NULL);
-    draw_btn(dc, &g_ui, g_ui.b_about, pt_wstr(PT_ID_BTN_ABOUT), FALSE, NULL);
-    draw_btn(dc, &g_ui, g_ui.b_zh, pt_wstr(PT_ID_BTN_ZH), pt_lang() == PT_LANG_ZH, NULL);
-    draw_btn(dc, &g_ui, g_ui.b_en, pt_wstr(PT_ID_BTN_EN), pt_lang() == PT_LANG_EN, NULL);
+    draw_btn(dc, g_ui.b_default, pt_wstr(PT_ID_BTN_DEFAULT), FALSE, NULL);
+    draw_btn(dc, g_ui.b_ok, pt_wstr(PT_ID_BTN_OK), TRUE, NULL);
+    draw_btn(dc, g_ui.b_cancel, pt_wstr(PT_ID_BTN_EXIT), FALSE, NULL);
+    draw_btn(dc, g_ui.b_about, pt_wstr(PT_ID_BTN_ABOUT), FALSE, NULL);
+    draw_btn(dc, g_ui.b_zh, pt_wstr(PT_ID_BTN_ZH), pt_lang() == PT_LANG_ZH, NULL);
+    draw_btn(dc, g_ui.b_en, pt_wstr(PT_ID_BTN_EN), pt_lang() == PT_LANG_EN, NULL);
     EndPaint(hwnd, &ps);
-}
-
-static void apply_lang(PtLang lang)
-{
-    pt_set_lang(lang);
-    close_menus();
-    SetWindowPos(g_main_hwnd, NULL, 0, 0, g_ui.main_w, g_ui.main_h,
-                 SWP_NOMOVE | SWP_NOZORDER);
-    InvalidateRect(g_main_hwnd, NULL, TRUE);
 }
 
 static void menu2_paint(HWND hwnd)
@@ -1008,19 +854,19 @@ static void menu2_paint(HWND hwnd)
     FillRect(dc, &cr, bg);
     DeleteObject(bg);
     if (g_openRow < 0) { EndPaint(hwnd, &ps); return; }
-    int n = menu2_count(g_openRow);
+    int n = pt_menu2_count(g_openRow);
     for (int k = 0; k < n; k++) {
-        Box b = ui_menu2_item(&g_ui, k);
         wchar_t label[64];
         swprintf(label, 64, L"%s%s", menu2_text(g_openRow, k),
                  menu2_has_child(g_openRow, k) ? L" ▸" : L"");
         BOOL sel = (menu2_has_child(g_openRow, k) && g_openLevel == 2)
                    || menu2_selected(g_openRow, k);
-        draw_btn(dc, &g_ui, b, label, sel,
+        UiBox b = g_ui.menu2_items[k];
+        draw_btn(dc, b, label, sel,
                  g_openRow == 1 && k < PRESET_COUNT ? pt_presets()[k].fg : NULL);
         if (g_openRow == 3 && k == 2) {
-            RECT sep = { b.x + g_ui.gap, b.y + b.h + 1,
-                         b.x + b.w - g_ui.gap, b.y + b.h + 2 };
+            RECT sep = { (int)(b.x + g_ui.gap), (int)(b.y + b.h + 1),
+                         (int)(b.x + b.w - g_ui.gap), (int)(b.y + b.h + 2) };
             HBRUSH sb = CreateSolidBrush(RGB(190, 190, 190));
             FillRect(dc, &sep, sb);
             DeleteObject(sb);
@@ -1041,11 +887,10 @@ static void menu3_paint(HWND hwnd)
     if (g_openLevel != 2) { EndPaint(hwnd, &ps); return; }
     int n = menu3_count();
     for (int k = 0; k < n; k++) {
-        Box b = ui_menu3_item(&g_ui, k);
         if (g_thirdKind == 0 && k == 0) {
-            draw_btn(dc, &g_ui, b, pt_wstr(PT_ID_CONFIRM_NUM), FALSE, NULL);
+            draw_btn(dc, g_ui.menu3_items[k], pt_wstr(PT_ID_CONFIRM_NUM), FALSE, NULL);
         } else {
-            draw_btn(dc, &g_ui, b, menu3_text(k),
+            draw_btn(dc, g_ui.menu3_items[k], menu3_text(k),
                      (g_thirdKind == 1 && k == 0 && g_draft.transparent_bg)
                      || (g_thirdKind == 2 && g_draft.sound_on == (k == 0)), NULL);
         }
@@ -1061,7 +906,7 @@ static void main_click(int x, int y)
     if (in_box(g_ui.b_en, x, y)) { apply_lang(PT_LANG_EN); return; }
     if (in_box(g_ui.b_ok, x, y)) { g_modal_ok = TRUE; g_modal_done = TRUE; return; }
     if (in_box(g_ui.b_cancel, x, y)) { g_modal_quit = TRUE; g_modal_done = TRUE; return; }
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < PT_ROW_COUNT; i++) {
         if (in_box(g_ui.rows[i], x, y)) {
             if (g_openRow == i) close_menus();
             else show_menu2(i);
@@ -1074,22 +919,15 @@ static void main_click(int x, int y)
 static void menu2_click(int x, int y)
 {
     if (g_openRow < 0) return;
-    int n = menu2_count(g_openRow);
+    int n = pt_menu2_count(g_openRow);
     for (int k = 0; k < n; k++) {
-        Box b = ui_menu2_item(&g_ui, k);
-        if (!in_box(b, x, y)) continue;
+        if (!in_box(g_ui.menu2_items[k], x, y)) continue;
         if (menu2_has_child(g_openRow, k)) {
             g_thirdKind = (g_openRow == 3) ? 2 : (g_openRow == 1 ? 1 : 0);
             show_menu3(k);
             return;
         }
-        int val = pt_menu2_value(g_openRow, k);
-        if (g_openRow == 0) g_draft.duration_min = val;
-        else if (g_openRow == 1) {
-            g_draft.transparent_bg = true;
-            memcpy(g_draft.fg, pt_presets()[k].fg, 3);
-        } else if (g_openRow == 2) g_draft.opacity = val;
-        else g_draft.end_action = (EndAction)k;
+        ui_apply_menu2(&g_draft, g_openRow, k);
         close_menus();
         return;
     }
@@ -1100,28 +938,21 @@ static void menu3_click(int x, int y)
     if (g_openLevel != 2) return;
     int n = menu3_count();
     for (int k = 0; k < n; k++) {
-        Box b = ui_menu3_item(&g_ui, k);
-        if (!in_box(b, x, y)) continue;
+        if (!in_box(g_ui.menu3_items[k], x, y)) continue;
         if (g_thirdKind == 0) {
-            wchar_t buf[32];
-            if (g_num_edit) GetWindowTextW(g_num_edit, buf, 32);
-            else buf[0] = 0;
-            size_t n = wcslen(buf);
-            if (n == 0 || n > 3) { MessageBeep(MB_ICONEXCLAMATION); return; }
-            for (size_t i = 0; i < n; i++) {
-                if (buf[i] < L'0' || buf[i] > L'9') {
-                    MessageBeep(MB_ICONEXCLAMATION);
-                    return;
-                }
+            wchar_t wbuf[32];
+            if (g_num_edit) GetWindowTextW(g_num_edit, wbuf, 32);
+            else wbuf[0] = 0;
+            char buf[64];
+            WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, buf, sizeof(buf), NULL, NULL);
+            int v = 0;
+            int min = (g_openRow == 0) ? PT_DURATION_MIN : PT_OPACITY_MIN;
+            int max = (g_openRow == 0) ? PT_DURATION_MAX : PT_OPACITY_MAX;
+            if (!ui_parse_custom_int(buf, min, max, &v)) {
+                MessageBeep(MB_ICONEXCLAMATION);
+                return;
             }
-            int v = pt_wtoi(buf);
-            if (g_openRow == 0) {
-                if (v < PT_DURATION_MIN || v > PT_DURATION_MAX) { MessageBeep(MB_ICONEXCLAMATION); return; }
-                g_draft.duration_min = v;
-            } else {
-                if (v < PT_OPACITY_MIN || v > PT_OPACITY_MAX) { MessageBeep(MB_ICONEXCLAMATION); return; }
-                g_draft.opacity = v;
-            }
+            ui_apply_menu3(&g_draft, g_openRow, 0, k, v);
             close_menus();
         } else if (g_thirdKind == 1) {
             if (k == 0) { g_draft.transparent_bg = true; InvalidateRect(g_menu3_hwnd, NULL, TRUE); }
@@ -1135,15 +966,15 @@ static void menu3_click(int x, int y)
                 cc.Flags = CC_RGBINIT | CC_FULLOPEN;
                 cc.rgbResult = rgbref(k == 1 ? g_draft.bg : g_draft.fg);
                 if (ChooseColorW(&cc)) {
-                    if (k == 1) {
-                        g_draft.transparent_bg = false;
-                        bytes_from_colorref(cc.rgbResult, g_draft.bg);
-                    } else bytes_from_colorref(cc.rgbResult, g_draft.fg);
+                    unsigned char rgb[3];
+                    bytes_from_colorref(cc.rgbResult, rgb);
+                    if (k == 1) ui_set_bg(&g_draft, rgb);
+                    else ui_set_fg(&g_draft, rgb);
                 }
                 InvalidateRect(g_menu3_hwnd, NULL, TRUE);
             } else close_menus();
         } else {
-            g_draft.sound_on = (k == 0);
+            ui_apply_menu3(&g_draft, g_openRow, 2, k, 0);
             close_menus();
         }
         return;
@@ -1164,6 +995,11 @@ static LRESULT CALLBACK menu_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else menu3_click(x, y);
         return 0;
     }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        if (g_openLevel > 0) close_menus();
+        else { g_modal_quit = TRUE; g_modal_done = TRUE; }
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
@@ -1178,8 +1014,8 @@ static LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) {
-            g_modal_quit = TRUE;
-            g_modal_done = TRUE;
+            if (g_openLevel > 0) close_menus();
+            else { g_modal_quit = TRUE; g_modal_done = TRUE; }
         }
         return 0;
     case WM_CLOSE:
@@ -1219,12 +1055,12 @@ static BOOL show_settings(void)
     g_modal_done = FALSE;
     g_modal_ok = FALSE;
     g_modal_quit = FALSE;
-    ui_metrics(&g_ui);
+    refresh_layout();
 
     wchar_t caption[64];
     swprintf(caption, 64, pt_wstr(PT_ID_APP_TITLE_FMT), PPTCOUNTDOWN_VERSION_WIDE);
     LONG style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    RECT wr = { 0, 0, g_ui.main_w, g_ui.main_h };
+    RECT wr = { 0, 0, (int)g_ui.main_w, (int)g_ui.main_h };
     AdjustWindowRectEx(&wr, style, FALSE, 0);
     HWND hwnd = CreateWindowExW(0, L"PPTCountdownSettings", caption, style,
                                 CW_USEDEFAULT, CW_USEDEFAULT,
@@ -1234,11 +1070,11 @@ static BOOL show_settings(void)
 
     g_menu2_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                                    L"PPTCountdownMenu", L"", WS_POPUP | WS_BORDER,
-                                   0, 0, g_ui.menu2_w, g_ui.menu2_h,
+                                   0, 0, (int)g_ui.menu2_w, (int)g_ui.menu2_h,
                                    hwnd, NULL, g_hinst, NULL);
     g_menu3_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                                    L"PPTCountdownMenu", L"", WS_POPUP | WS_BORDER,
-                                   0, 0, g_ui.menu3_w, g_ui.menu3_h,
+                                   0, 0, (int)g_ui.menu3_w, (int)g_ui.menu3_h,
                                    hwnd, NULL, g_hinst, NULL);
     g_num_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                  WS_CHILD | ES_NUMBER | ES_AUTOHSCROLL,
@@ -1249,7 +1085,8 @@ static BOOL show_settings(void)
 
     RECT rc;
     GetWindowRect(hwnd, &rc);
-    int sx = (GetSystemMetrics(SM_CXSCREEN) - (rc.right - rc.left) - g_ui.menu2_w - g_ui.menu3_w) / 2;
+    int sx = (GetSystemMetrics(SM_CXSCREEN) - (rc.right - rc.left)
+              - (int)g_ui.menu2_w - (int)g_ui.menu3_w) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - (rc.bottom - rc.top)) / 2;
     if (sx < 4) sx = 4;
     if (sy < 4) sy = 4;
@@ -1262,17 +1099,11 @@ static BOOL show_settings(void)
     while (!g_modal_done) {
         if (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) { g_modal_done = TRUE; g_modal_quit = TRUE; break; }
-            if (msg.message == WM_KEYDOWN && g_openLevel == 2 && g_thirdKind == 0) {
-                if (msg.wParam == VK_RETURN) {
-                    Box b = ui_menu3_item(&g_ui, 0);
-                    menu3_click(b.x + b.w / 2, b.y + b.h / 2);
-                    continue;
-                }
-                if (msg.wParam == VK_ESCAPE) {
-                    g_modal_quit = TRUE;
-                    g_modal_done = TRUE;
-                    break;
-                }
+            if (msg.message == WM_KEYDOWN && g_openLevel == 2 && g_thirdKind == 0
+                && msg.wParam == VK_RETURN) {
+                UiBox b = g_ui.menu3_items[0];
+                menu3_click((int)(b.x + b.w / 2), (int)(b.y + b.h / 2));
+                continue;
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -1290,7 +1121,7 @@ static BOOL show_settings(void)
 
 static void win_cleanup(void)
 {
-    remove_temp();
+    win_temp_remove();
     for (int i = 0; i < g_hwnd_count; i++) DestroyWindow(g_hwnd[i]);
     safe_release(&g_ppt_app);
     safe_release(&g_wps_app);
@@ -1305,6 +1136,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
     (void)mutex;
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
+    core_set_platform(&g_core_ops);
     CoInitialize(NULL);
     settings_defaults(&g_settings);
 
@@ -1316,8 +1148,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
 
     core_init(&g_timer, &g_settings);
     core_start(&g_timer, &g_settings);
-    write_temp(&g_timer.settings);
-    beepseq_clear(&g_beepseq);
+    g_core_ops.temp_write(&g_timer.settings);
 
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
@@ -1332,7 +1163,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
     RegisterHotKey(NULL, 2, MOD_CONTROL | MOD_ALT, 'R');
     RegisterHotKey(NULL, 3, MOD_CONTROL | MOD_ALT, 'Q');
 
-    DWORD last_poll = 0;
+    int last_alpha = -1;
     MSG msg;
     while (g_running) {
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -1341,7 +1172,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
                 if (msg.wParam == 1) {
                     if (show_settings()) {
                         core_start(&g_timer, &g_settings);
-                        write_temp(&g_timer.settings);
+                        g_core_ops.temp_write(&g_timer.settings);
                     }
                 } else if (msg.wParam == 2) {
                     core_reset(&g_timer);
@@ -1355,61 +1186,32 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
         }
         if (!g_running) break;
 
-        DWORD now = GetTickCount();
-        if (now - last_poll >= 100) {
-            BOOL fg = foreground_is_presenter();
-            BOOL by_window = window_slideshow_running();
-            IDispatch *app = fg ? connect_app() : NULL;
-            BOOL by_com = (app && com_slideshow_running(app));
-            BOOL running = by_window || by_com;
-            if (running) g_saw_presenter = TRUE;
-
-            if (core_tick(&g_timer, running, fg))
-                beepseq_start(&g_beepseq, g_timer.settings.sound_on);
-            beepseq_poll(&g_beepseq);
-
-            BOOL blinking = (g_timer.state == ST_BLINK && running);
-            g_blink_active = blinking;
-            BOOL show = !blinking || ((now / 500) % 2 == 0);
-            BOOL vis_changed = (show != g_blink_on);
-            g_blink_on = show;
-
-            OverlaySig sig;
-            memset(&sig, 0, sizeof(sig));
-            core_format(&g_timer, sig.text, sizeof(sig.text));
-            sig.opacity = g_timer.settings.opacity;
-            sig.transparent = g_timer.settings.transparent_bg || blinking;
-            sig.blink_active = blinking;
-            sig.show = show;
-            memcpy(sig.fg, g_timer.settings.fg, 3);
-            memcpy(sig.bg, g_timer.settings.bg, 3);
-
-            BOOL first = !g_sig_valid;
-            BOOL attr_changed = first || sig.opacity != g_last_sig.opacity ||
-                                sig.transparent != g_last_sig.transparent;
-            if (first || vis_changed || memcmp(&sig, &g_last_sig, sizeof(sig)) != 0) {
-                g_last_sig = sig;
-                g_sig_valid = TRUE;
-                for (int i = 0; i < g_hwnd_count; i++) {
-                    if (first || vis_changed) {
-                        ShowWindow(g_hwnd[i], show ? SW_SHOWNOACTIVATE : SW_HIDE);
-                        SetWindowPos(g_hwnd[i], HWND_TOPMOST, 0, 0, 0, 0,
-                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    }
-                    if (attr_changed) {
-                        SetLayeredWindowAttributes(g_hwnd[i],
-                            sig.transparent ? OVERLAY_KEY : 0,
-                            (BYTE)(sig.opacity * 255 / 100),
-                            sig.transparent ? (LWA_COLORKEY | LWA_ALPHA) : LWA_ALPHA);
-                    }
-                    InvalidateRect(g_hwnd[i], NULL, FALSE);
+        CoreDisplaySig sig;
+        bool first = core_sig_first(&g_timer);
+        bool changed = false;
+        bool vis_changed = core_poll(&g_timer, &sig, &changed);
+        g_blink_active = sig.blink_active;
+        bool attr_changed = first || sig.opacity != last_alpha;
+        last_alpha = sig.opacity;
+        if (changed) {
+            for (int i = 0; i < g_hwnd_count; i++) {
+                if (first || vis_changed) {
+                    ShowWindow(g_hwnd[i], sig.show ? SW_SHOWNOACTIVATE : SW_HIDE);
+                    SetWindowPos(g_hwnd[i], HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
+                if (attr_changed) {
+                    SetLayeredWindowAttributes(g_hwnd[i],
+                        sig.transparent ? OVERLAY_KEY : 0,
+                        (BYTE)(sig.opacity * 255 / 100),
+                        sig.transparent ? (LWA_COLORKEY | LWA_ALPHA) : LWA_ALPHA);
+                }
+                InvalidateRect(g_hwnd[i], NULL, FALSE);
             }
+        }
 
-            if (g_saw_presenter && !presenter_process_exists()) {
-                g_running = FALSE;
-            }
-            last_poll = now;
+        if (g_timer.saw_presenter && !g_core_ops.presenter_exists()) {
+            g_running = FALSE;
         }
         Sleep(20);
     }
