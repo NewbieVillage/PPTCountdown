@@ -5,9 +5,7 @@
 #include "core.h"
 #include "version.h"
 
-#define PT_NS_STRINGS 1
-#define PT_S(s) @s
-#include "strings.h"
+#include "ui.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -34,16 +32,23 @@ static const CGFloat kPanelHeight = 72.0;
 static CGFloat g_panelWidth = 200.0;
 
 typedef struct {
+    char text[32];
+    int opacity;
+    BOOL transparent;
+    BOOL blink_active;
     unsigned char fg[3];
-    NSString *name;
-} MacPreset;
+    unsigned char bg[3];
+} OverlaySig;
 
-static MacPreset g_presets[] = {
-#define PT_COLOR_ITEM(r,g,b,name) {{r,g,b}, name},
-    PT_COLOR_PRESETS(PT_COLOR_ITEM)
-#undef PT_COLOR_ITEM
-};
-#define PRESET_COUNT ((int)(sizeof(g_presets)/sizeof(g_presets[0])))
+static OverlaySig g_last_sig;
+static BOOL g_sig_valid = NO;
+
+#define PRESET_COUNT PT_PRESET_COUNT
+
+NSString *pt_nsstr(PtStrId id)
+{
+    return [NSString stringWithUTF8String:pt_str(id)];
+}
 
 static NSString *ppt_temp_path(void)
 {
@@ -91,10 +96,15 @@ static void mac_reset(void);
 static void mac_quit(void);
 static void mac_show_about(void);
 
+static NSFont *timer_font(CGFloat size)
+{
+    /* 等宽数字：秒数变化时数字宽度恒定，避免计时画面左右跳动 */
+    return [NSFont monospacedDigitSystemFontOfSize:size weight:NSFontWeightBold];
+}
+
 static CGFloat panel_width(void)
 {
-    NSDictionary *attrs = @{ NSFontAttributeName:
-        [NSFont boldSystemFontOfSize:kPanelHeight - 2.0] };
+    NSDictionary *attrs = @{ NSFontAttributeName: timer_font(kPanelHeight - 2.0) };
     CGFloat w = [@"4:00:00" sizeWithAttributes:attrs].width;
     return w + 12.0;
 }
@@ -156,9 +166,33 @@ static void snap_top(void)
     NSRect bounds = [self bounds];
     BOOL blink = g_blinkActive;
     BOOL transparent = g_timer.settings.transparent_bg && !blink;
-    NSColor *bg = blink ? [NSColor redColor] : color_from_bytes(g_timer.settings.bg);
+    NSColor *bg = color_from_bytes(g_timer.settings.bg);
     NSColor *fg = blink ? [NSColor whiteColor] : color_from_bytes(g_timer.settings.fg);
-    if (transparent) {
+
+    char buf[32];
+    core_format(&g_timer, buf, sizeof(buf));
+    NSString *text = [NSString stringWithUTF8String:buf];
+    CGFloat fontSize = bounds.size.height - 2.0;
+    if (fontSize < 8.0) fontSize = 8.0;
+    NSFont *font = timer_font(fontSize);
+    NSDictionary *attrs = @{
+        NSForegroundColorAttributeName: fg,
+        NSFontAttributeName: font
+    };
+    NSSize size = [text sizeWithAttributes:attrs];
+    NSPoint p = NSMakePoint((bounds.size.width - size.width) / 2.0,
+                            (bounds.size.height - size.height) / 2.0);
+
+    if (blink) {
+        /* 闪烁红底只覆盖数字宽度 + 少量留白，不铺满整条窗口横幅 */
+        [[NSColor clearColor] setFill];
+        NSRectFillUsingOperation(bounds, NSCompositingOperationCopy);
+        CGFloat padX = 8.0;
+        NSRect banner = NSMakeRect(p.x - padX, 0.0,
+                                   size.width + 2.0 * padX, bounds.size.height);
+        [[NSColor redColor] setFill];
+        NSRectFill(banner);
+    } else if (transparent) {
         [[NSColor clearColor] setFill];
         NSRectFillUsingOperation(bounds, NSCompositingOperationCopy);
     } else {
@@ -166,25 +200,13 @@ static void snap_top(void)
         NSRectFill(bounds);
     }
 
-    char buf[32];
-    core_format(&g_timer, buf, sizeof(buf));
-    NSString *text = [NSString stringWithUTF8String:buf];
-    CGFloat fontSize = bounds.size.height - 2.0;
-    if (fontSize < 8.0) fontSize = 8.0;
-    NSDictionary *attrs = @{
-        NSForegroundColorAttributeName: fg,
-        NSFontAttributeName: [NSFont boldSystemFontOfSize:fontSize]
-    };
-    NSSize size = [text sizeWithAttributes:attrs];
-    NSPoint p = NSMakePoint((bounds.size.width - size.width) / 2.0,
-                            (bounds.size.height - size.height) / 2.0);
     if (transparent) {
         const unsigned char *c = g_timer.settings.fg;
         NSColor *outline = (c[0] + c[1] + c[2]) > 380
                            ? [NSColor blackColor] : [NSColor whiteColor];
         NSDictionary *oattrs = @{
             NSForegroundColorAttributeName: outline,
-            NSFontAttributeName: [NSFont boldSystemFontOfSize:fontSize],
+            NSFontAttributeName: font,
             NSStrokeColorAttributeName: outline,
             NSStrokeWidthAttributeName: @(-3.0)
         };
@@ -216,10 +238,10 @@ static void snap_top(void)
 - (void)rightMouseDown:(NSEvent *)event
 {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
-    [menu addItemWithTitle:PT_STR_MENU_SETTINGS action:@selector(menuSettings:) keyEquivalent:@""];
-    [menu addItemWithTitle:PT_STR_MENU_RESET action:@selector(menuReset:) keyEquivalent:@""];
+    [menu addItemWithTitle:pt_nsstr(PT_ID_MENU_SETTINGS) action:@selector(menuSettings:) keyEquivalent:@""];
+    [menu addItemWithTitle:pt_nsstr(PT_ID_MENU_RESET) action:@selector(menuReset:) keyEquivalent:@""];
     [menu addItem:[NSMenuItem separatorItem]];
-    [menu addItemWithTitle:PT_STR_MENU_EXIT action:@selector(menuQuit:) keyEquivalent:@""];
+    [menu addItemWithTitle:pt_nsstr(PT_ID_MENU_EXIT) action:@selector(menuQuit:) keyEquivalent:@""];
     for (NSMenuItem *item in [menu itemArray]) [item setTarget:self];
     [NSMenu popUpContextMenu:menu withEvent:event forView:self];
 }
@@ -239,12 +261,13 @@ static int g_openLevel = 0;
 static int g_thirdKind = 0;
 static NSWindow *g_menu2;
 static NSWindow *g_menu3;
+static NSWindow *g_settingsWindow;
 static NSTextField *g_numField;
 
 typedef struct {
     CGFloat pad, gap, item_h, row_h, swatch_w, swatch_gap, arrow_w, edit_w;
     NSRect rows[4];
-    NSRect bDefault, bAbout, bOk, bCancel;
+    NSRect bDefault, bAbout, bZh, bEn, bOk, bCancel;
     CGFloat main_w, main_h;
     CGFloat menu2_w, menu2_h;
     CGFloat menu3_w, menu3_h;
@@ -263,13 +286,14 @@ static MacUi g_ui;
 @property (nonatomic, assign) int level;
 @end
 
-@interface SettingsView : NSView <NSWindowDelegate>
+@interface SettingsView : NSView <NSWindowDelegate, NSTextFieldDelegate, NSTextViewDelegate>
 @property (nonatomic, assign) BOOL modalOK;
+@property (nonatomic, assign) BOOL modalQuit;
 @property (nonatomic, assign) BOOL done;
 @end
 
 @interface SettingsController : NSObject
-- (BOOL)run;
+- (int)run;
 @end
 
 static NSRect mac_box(CGFloat x, CGFloat y, CGFloat w, CGFloat h)
@@ -282,110 +306,50 @@ static BOOL mac_hit(NSRect r, NSPoint p)
     return NSPointInRect(p, r);
 }
 
-static int mac_preset_index(const Settings *s)
-{
-    if (!s->transparent_bg) return PRESET_COUNT;
-    for (int i = 0; i < PRESET_COUNT; i++) {
-        if (memcmp(g_presets[i].fg, s->fg, 3) == 0) return i;
-    }
-    return PRESET_COUNT;
-}
-
 static NSString *mac_row_title(int row)
 {
-    static NSString *titles[] = { PT_STR_ROW_TIME, PT_STR_ROW_COLOR,
-                                  PT_STR_ROW_OPACITY, PT_STR_ROW_ACTION };
-    return titles[row];
+    return pt_nsstr(pt_row_title(row));
 }
 
 static NSString *mac_row_value(int row)
 {
-    if (row == 0) return [NSString stringWithFormat:PT_STR_DURATION_FMT, g_draft.duration_min];
-    if (row == 1) {
-        int p = mac_preset_index(&g_draft);
-        if (p < PRESET_COUNT) return g_presets[p].name;
-        return g_draft.transparent_bg
-            ? [NSString stringWithFormat:PT_STR_CUSTOM_TRANS_FMT,
-               g_draft.fg[0], g_draft.fg[1], g_draft.fg[2]]
-            : [NSString stringWithFormat:PT_STR_CUSTOM_BG_FMT,
-               g_draft.bg[0], g_draft.bg[1], g_draft.bg[2]];
+    char buf[128];
+    pt_row_value(row, &g_draft, buf, sizeof(buf));
+    return [NSString stringWithUTF8String:buf];
+}
+
+/* NSString stringWithFormat: 的 %s 按系统默认 C 编码解析，不能直接传 UTF-8 中文；
+ * 统一把共享格式串的 %s 换成 %@，参数全部使用 NSString。 */
+static NSString *mac_fmt(PtStrId id, NSString *a, NSString *b)
+{
+    NSString *fmt = [pt_nsstr(id) stringByReplacingOccurrencesOfString:@"%s"
+                                                            withString:@"%@"];
+    return [NSString stringWithFormat:fmt, a, b];
+}
+
+static NSString *mac_row_line(int row)
+{
+    return mac_fmt(PT_ID_ROW_FMT, mac_row_title(row), mac_row_value(row));
+}
+
+/* 自定义输入只允许最多 3 位纯整数，杜绝小数、负号与超大数 */
+static BOOL mac_parse_int(NSTextField *field, int *out)
+{
+    const char *s = [[field stringValue] UTF8String];
+    if (!s || !*s || strlen(s) > 3) return NO;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return NO;
     }
-    if (row == 2) return [NSString stringWithFormat:@"%d", g_draft.opacity];
-    static NSString *acts[] = {
-#define PT_ACT_ITEM(name) name,
-        PT_END_ACTIONS(PT_ACT_ITEM)
-#undef PT_ACT_ITEM
-    };
-    return [NSString stringWithFormat:PT_STR_ROW_ACTION_FMT, acts[(int)g_draft.end_action],
-            g_draft.sound_on ? PT_STR_YES : PT_STR_NO];
+    *out = atoi(s);
+    return YES;
 }
 
-static int mac_menu2_count(int row) { return row == 3 ? 4 : 7; }
-
-static NSString *mac_menu2_text(int row, int k)
-{
-    static NSString *durs[] = {
-#define PT_DUR_ITEM(v,name) name,
-        PT_DURATIONS(PT_DUR_ITEM)
-#undef PT_DUR_ITEM
-        PT_STR_CUSTOM
-    };
-    static NSString *ops[] = {
-#define PT_OP_ITEM(v,name) name,
-        PT_OPACITIES(PT_OP_ITEM)
-#undef PT_OP_ITEM
-        PT_STR_CUSTOM
-    };
-    static NSString *acts[] = {
-#define PT_ACT_ITEM(name) name,
-        PT_END_ACTIONS(PT_ACT_ITEM)
-#undef PT_ACT_ITEM
-        PT_STR_SOUND_PROMPT
-    };
-    if (row == 0) return durs[k];
-    if (row == 1) return k < PRESET_COUNT ? g_presets[k].name : PT_STR_CUSTOM;
-    if (row == 2) return ops[k];
-    return acts[k];
-}
-
-static BOOL mac_menu2_selected(int row, int k)
-{
-    static const int durs[] = {
-#define PT_DUR_ITEM(v,name) v,
-        PT_DURATIONS(PT_DUR_ITEM)
-#undef PT_DUR_ITEM
-    };
-    static const int ops[] = {
-#define PT_OP_ITEM(v,name) v,
-        PT_OPACITIES(PT_OP_ITEM)
-#undef PT_OP_ITEM
-    };
-    if (row == 0) return k < 6 && durs[k] == g_draft.duration_min;
-    if (row == 1) return k < PRESET_COUNT && mac_preset_index(&g_draft) == k;
-    if (row == 2) return k < 6 && ops[k] == g_draft.opacity;
-    return k < 3 && (int)g_draft.end_action == k;
-}
-
-static BOOL mac_menu2_child(int row, int k)
-{
-    return (row < 3 && k == 6) || (row == 3 && k == 3);
-}
-
-static int mac_menu3_count(void)
-{
-    if (g_thirdKind == 0) return 1;
-    if (g_thirdKind == 1) return 4;
-    return 2;
-}
-
-static NSString *mac_menu3_text(int k)
-{
-    static NSString *labels[] = { PT_STR_TRANSPARENT_BG, PT_STR_PICK_BG,
-                                  PT_STR_PICK_FG, PT_STR_DONE };
-    static NSString *yn[] = { PT_STR_YES, PT_STR_NO };
-    if (g_thirdKind == 1) return labels[k];
-    return yn[k];
-}
+static int mac_menu2_count(int row) { return pt_menu2_count(row); }
+static NSString *mac_menu2_text(int row, int k) { return pt_nsstr(pt_menu2_label(row, k)); }
+static BOOL mac_menu2_selected(int row, int k) { return pt_menu2_selected(row, k, &g_draft); }
+static BOOL mac_menu2_child(int row, int k) { return pt_menu2_has_child(row, k); }
+static int mac_menu3_count(void) { return pt_menu3_count(g_thirdKind); }
+static NSString *mac_menu3_text(int k) { return pt_nsstr(pt_menu3_label(g_thirdKind, k)); }
 
 static CGFloat mac_text_w(NSString *s)
 {
@@ -403,29 +367,31 @@ static CGFloat mac_btn_w(const MacUi *m, NSString *s, BOOL swatch, BOOL arrow)
 
 static void mac_metrics(MacUi *m)
 {
-    m->pad = UI_FONT_PT * 0.6;
-    m->gap = UI_FONT_PT * 0.32;
-    m->item_h = UI_FONT_PT + 2 * m->gap + 4;
+    m->pad = UI_FONT_PT * 0.36;
+    m->gap = UI_FONT_PT * 0.18;
+    m->item_h = UI_FONT_PT + 2 * m->gap + 2;
     m->row_h = m->item_h + m->gap / 2;
-    m->swatch_w = UI_FONT_PT;
+    m->swatch_w = UI_FONT_PT * 0.85;
     m->swatch_gap = m->pad / 2;
-    m->arrow_w = UI_FONT_PT;
-    m->edit_w = UI_FONT_PT * 5;
+    m->arrow_w = UI_FONT_PT * 0.7;
+    m->edit_w = mac_text_w(@"888") + 14; /* 最多 3 位数字 + 边框内留白 */
 
     CGFloat need = 0;
     for (int i = 0; i < 4; i++) {
-        NSString *line = [NSString stringWithFormat:@"%@：%@",
-                          mac_row_title(i), mac_row_value(i)];
+        NSString *line = mac_row_line(i);
         CGFloat w = mac_btn_w(m, line, NO, NO);
         if (w > need) need = w;
     }
-    CGFloat w1 = mac_btn_w(m, PT_STR_BTN_DEFAULT, NO, NO);
-    CGFloat w2 = mac_btn_w(m, PT_STR_BTN_OK, NO, NO);
-    CGFloat w3 = mac_btn_w(m, PT_STR_BTN_CANCEL, NO, NO);
+    CGFloat w1 = mac_btn_w(m, pt_nsstr(PT_ID_BTN_DEFAULT), NO, NO);
+    CGFloat w2 = mac_btn_w(m, pt_nsstr(PT_ID_BTN_OK), NO, NO);
+    CGFloat w3 = mac_btn_w(m, pt_nsstr(PT_ID_BTN_EXIT), NO, NO);
     CGFloat bottom = w1 + w2 + w3 + 2 * m->gap;
     if (bottom > need) need = bottom;
-    CGFloat wa = mac_btn_w(m, PT_STR_BTN_ABOUT, NO, NO);
-    if (wa > need) need = wa;
+    CGFloat wa = mac_btn_w(m, pt_nsstr(PT_ID_BTN_ABOUT), NO, NO);
+    CGFloat wz = mac_btn_w(m, pt_nsstr(PT_ID_BTN_ZH), NO, NO);
+    CGFloat we = mac_btn_w(m, pt_nsstr(PT_ID_BTN_EN), NO, NO);
+    CGFloat foot = wa + wz + we + 2 * m->gap;
+    if (foot > need) need = foot;
     CGFloat cap_min = 80 + 70 + 2 * m->pad;
     if (cap_min > need) need = cap_min;
     m->main_w = need + 2 * m->pad;
@@ -449,8 +415,10 @@ static void mac_metrics(MacUi *m)
     m->bOk = mac_box(m->pad + w1 + m->gap, y, w2, m->item_h);
     m->bCancel = mac_box(m->bOk.origin.x + w2 + m->gap, y, w3, m->item_h);
     y += m->item_h + m->gap;
-    wa = mac_btn_w(m, PT_STR_BTN_ABOUT, NO, NO);
-    m->bAbout = mac_box((m->main_w - wa) / 2, y, wa, m->item_h);
+    CGFloat foot_x = (m->main_w - foot) / 2;
+    m->bZh = mac_box(foot_x, y, wz, m->item_h);
+    m->bEn = mac_box(foot_x + wz + m->gap, y, we, m->item_h);
+    m->bAbout = mac_box(m->bEn.origin.x + we + m->gap, y, wa, m->item_h);
     m->main_h = y + m->item_h + m->pad;
 
     CGFloat m2w = 0;
@@ -471,7 +439,7 @@ static void mac_metrics(MacUi *m)
 
     CGFloat m3w = 0;
     if (g_thirdKind == 0) {
-        m3w = m->edit_w + m->gap + mac_btn_w(m, PT_STR_CONFIRM_NUM, NO, NO);
+        m3w = m->edit_w + m->gap + mac_btn_w(m, pt_nsstr(PT_ID_CONFIRM_NUM), NO, NO);
     } else {
         int n = mac_menu3_count();
         for (int k = 0; k < n; k++) {
@@ -495,7 +463,7 @@ static NSRect mac_menu3_item(const MacUi *m, int k)
     NSRect b = mac_box(m->pad, m->pad + k * (m->item_h + m->gap),
                        m->menu3_w - 2 * m->pad, m->item_h);
     if (g_thirdKind == 0 && k == 0) {
-        CGFloat cw = mac_btn_w(m, PT_STR_CONFIRM_NUM, NO, NO);
+        CGFloat cw = mac_btn_w(m, pt_nsstr(PT_ID_CONFIRM_NUM), NO, NO);
         b.origin.x = m->menu3_w - m->pad - cw;
         b.size.width = cw;
     }
@@ -555,6 +523,8 @@ static void mac_show_menu2(SettingsView *view, int row)
                         g_ui.menu2_w, g_ui.menu2_h);
     [g_menu2 setFrame:r2 display:YES];
     [g_menu2 orderFront:nil];
+    [g_menu2.contentView setNeedsDisplay:YES];
+    [g_menu2.contentView displayIfNeeded];
     [view setNeedsDisplay:YES];
 }
 
@@ -582,6 +552,7 @@ static void mac_show_menu3(int item)
         [g_numField setHidden:YES];
     }
     [g_menu3.contentView setNeedsDisplay:YES];
+    [g_menu3.contentView displayIfNeeded];
 }
 
 @implementation MenuView
@@ -605,7 +576,7 @@ static void mac_show_menu3(int item)
             BOOL sel = (mac_menu2_child(g_openRow, k) && g_openLevel == 2)
                        || mac_menu2_selected(g_openRow, k);
             mac_draw_btn(b, label, sel,
-                         g_openRow == 1 && k < PRESET_COUNT ? g_presets[k].fg : NULL, &g_ui);
+                         g_openRow == 1 && k < PRESET_COUNT ? pt_presets()[k].fg : NULL, &g_ui);
             if (g_openRow == 3 && k == 2) {
                 NSRect sep = NSMakeRect(NSMinX(b) + g_ui.gap, NSMaxY(b) + 1,
                                         NSWidth(b) - 2 * g_ui.gap, 1);
@@ -618,7 +589,7 @@ static void mac_show_menu3(int item)
         int n = mac_menu3_count();
         for (int k = 0; k < n; k++) {
             NSRect b = mac_menu3_item(&g_ui, k);
-            if (g_thirdKind == 0 && k == 0) mac_draw_btn(b, PT_STR_CONFIRM_NUM, NO, NULL, &g_ui);
+            if (g_thirdKind == 0 && k == 0) mac_draw_btn(b, pt_nsstr(PT_ID_CONFIRM_NUM), NO, NULL, &g_ui);
             else mac_draw_btn(b, mac_menu3_text(k),
                     (g_thirdKind == 1 && k == 0 && g_draft.transparent_bg)
                     || (g_thirdKind == 2 && g_draft.sound_on == (k == 0)), NULL, &g_ui);
@@ -639,21 +610,12 @@ static void mac_show_menu3(int item)
                 g_thirdKind = (g_openRow == 3) ? 2 : (g_openRow == 1 ? 1 : 0);
                 mac_show_menu3(k);
             } else {
-                static const int durs[] = {
-#define PT_DUR_ITEM(v,name) v,
-                    PT_DURATIONS(PT_DUR_ITEM)
-#undef PT_DUR_ITEM
-                };
-                static const int ops[] = {
-#define PT_OP_ITEM(v,name) v,
-                    PT_OPACITIES(PT_OP_ITEM)
-#undef PT_OP_ITEM
-                };
-                if (g_openRow == 0) g_draft.duration_min = durs[k];
+                int val = pt_menu2_value(g_openRow, k);
+                if (g_openRow == 0) g_draft.duration_min = val;
                 else if (g_openRow == 1) {
                     g_draft.transparent_bg = true;
-                    memcpy(g_draft.fg, g_presets[k].fg, 3);
-                } else if (g_openRow == 2) g_draft.opacity = ops[k];
+                    memcpy(g_draft.fg, pt_presets()[k].fg, 3);
+                } else if (g_openRow == 2) g_draft.opacity = val;
                 else g_draft.end_action = (EndAction)k;
                 mac_close_menus(sv);
             }
@@ -665,7 +627,8 @@ static void mac_show_menu3(int item)
         for (int k = 0; k < n; k++) {
             if (!mac_hit(mac_menu3_item(&g_ui, k), p)) continue;
             if (g_thirdKind == 0) {
-                int v = [g_numField intValue];
+                int v = 0;
+                if (!mac_parse_int(g_numField, &v)) { NSBeep(); return; }
                 if (g_openRow == 0) {
                     if (v < PT_DURATION_MIN || v > PT_DURATION_MAX) { NSBeep(); return; }
                     g_draft.duration_min = v;
@@ -717,21 +680,56 @@ static void mac_show_menu3(int item)
     [[NSColor whiteColor] setFill];
     NSRectFill([self bounds]);
     for (int i = 0; i < 4; i++) {
-        NSString *line = [NSString stringWithFormat:@"%@：%@",
-                          mac_row_title(i), mac_row_value(i)];
-        mac_draw_btn(g_ui.rows[i], line, g_openRow == i, NULL, &g_ui);
+        mac_draw_btn(g_ui.rows[i], mac_row_line(i), g_openRow == i, NULL, &g_ui);
     }
-    mac_draw_btn(g_ui.bDefault, PT_STR_BTN_DEFAULT, NO, NULL, &g_ui);
-    mac_draw_btn(g_ui.bAbout, PT_STR_BTN_ABOUT, NO, NULL, &g_ui);
-    mac_draw_btn(g_ui.bOk, PT_STR_BTN_OK, YES, NULL, &g_ui);
-    mac_draw_btn(g_ui.bCancel, PT_STR_BTN_CANCEL, NO, NULL, &g_ui);
+    mac_draw_btn(g_ui.bDefault, pt_nsstr(PT_ID_BTN_DEFAULT), NO, NULL, &g_ui);
+    mac_draw_btn(g_ui.bOk, pt_nsstr(PT_ID_BTN_OK), YES, NULL, &g_ui);
+    mac_draw_btn(g_ui.bCancel, pt_nsstr(PT_ID_BTN_EXIT), NO, NULL, &g_ui);
+    mac_draw_btn(g_ui.bAbout, pt_nsstr(PT_ID_BTN_ABOUT), NO, NULL, &g_ui);
+    mac_draw_btn(g_ui.bZh, pt_nsstr(PT_ID_BTN_ZH), pt_lang() == PT_LANG_ZH, NULL, &g_ui);
+    mac_draw_btn(g_ui.bEn, pt_nsstr(PT_ID_BTN_EN), pt_lang() == PT_LANG_EN, NULL, &g_ui);
+}
+
+- (void)applyLang:(PtLang)lang
+{
+    pt_set_lang(lang);
+    mac_close_menus(self);
+    mac_metrics(&g_ui);
+    [g_settingsWindow setContentSize:NSMakeSize(g_ui.main_w, g_ui.main_h)];
+    [self setFrame:NSMakeRect(0, 0, g_ui.main_w, g_ui.main_h)];
+    [g_settingsWindow setTitle:mac_fmt(PT_ID_APP_TITLE_FMT,
+        [NSString stringWithUTF8String:PPTCOUNTDOWN_VERSION_STRING], nil)];
+    [self setNeedsDisplay:YES];
+    [g_menu2.contentView setNeedsDisplay:YES];
+    [g_menu3.contentView setNeedsDisplay:YES];
+}
+
+- (BOOL)control:(NSControl *)control textShouldBeginEditing:(NSText *)fieldEditor
+{
+    if (control == g_numField && [fieldEditor isKindOfClass:[NSTextView class]]) {
+        [(NSTextView *)fieldEditor setDelegate:self];
+    }
+    return YES;
+}
+
+- (BOOL)textView:(NSTextView *)textView shouldChangeTextInRange:(NSRange)range
+replacementString:(NSString *)string
+{
+    NSCharacterSet *digits = [NSCharacterSet decimalDigitCharacterSet];
+    for (NSUInteger i = 0; i < [string length]; i++) {
+        if (![digits characterIsMember:[string characterAtIndex:i]]) return NO;
+    }
+    NSString *next = [[textView string] stringByReplacingCharactersInRange:range
+                                                              withString:string];
+    return [next length] <= 3;
 }
 
 - (void)numFieldReturn:(id)sender
 {
     (void)sender;
     if (g_thirdKind != 0) return;
-    int v = [g_numField intValue];
+    int v = 0;
+    if (!mac_parse_int(g_numField, &v)) { NSBeep(); return; }
     if (g_openRow == 0) {
         if (v < PT_DURATION_MIN || v > PT_DURATION_MAX) { NSBeep(); return; }
         g_draft.duration_min = v;
@@ -747,8 +745,10 @@ static void mac_show_menu3(int item)
     NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
     if (mac_hit(g_ui.bDefault, p)) { settings_defaults(&g_draft); mac_close_menus(self); return; }
     if (mac_hit(g_ui.bAbout, p)) { mac_show_about(); return; }
+    if (mac_hit(g_ui.bZh, p)) { [self applyLang:PT_LANG_ZH]; return; }
+    if (mac_hit(g_ui.bEn, p)) { [self applyLang:PT_LANG_EN]; return; }
     if (mac_hit(g_ui.bOk, p)) { self.modalOK = YES; self.done = YES; return; }
-    if (mac_hit(g_ui.bCancel, p)) { self.modalOK = NO; self.done = YES; return; }
+    if (mac_hit(g_ui.bCancel, p)) { self.modalQuit = YES; self.done = YES; return; }
     for (int i = 0; i < 4; i++) {
         if (mac_hit(g_ui.rows[i], p)) {
             if (g_openRow == i) mac_close_menus(self);
@@ -759,11 +759,19 @@ static void mac_show_menu3(int item)
     mac_close_menus(self);
 }
 
+- (BOOL)windowShouldClose:(NSWindow *)sender
+{
+    (void)sender;
+    self.modalQuit = YES;
+    self.done = YES;
+    return YES;
+}
+
 @end
 
 @implementation SettingsController
 
-- (BOOL)run
+- (int)run
 {
     g_draft = g_settings;
     g_openRow = -1;
@@ -774,10 +782,13 @@ static void mac_show_menu3(int item)
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
-    [w setTitle:[NSString stringWithFormat:PT_STR_APP_TITLE_FMT, PPTCOUNTDOWN_VERSION_STRING]];
+    g_settingsWindow = w;
+    [w setTitle:mac_fmt(PT_ID_APP_TITLE_FMT,
+        [NSString stringWithUTF8String:PPTCOUNTDOWN_VERSION_STRING], nil)];
     [w center];
     SettingsView *view = [[SettingsView alloc] initWithFrame:[[w contentView] bounds]];
     [w setContentView:view];
+    [w setDelegate:view];
 
     g_menu2 = [[MenuPanel alloc] initWithContentRect:NSMakeRect(0, 0, g_ui.menu2_w, g_ui.menu2_h)
                                           styleMask:NSWindowStyleMaskBorderless
@@ -799,17 +810,22 @@ static void mac_show_menu3(int item)
     m3.level = 3;
     [g_menu3 setContentView:m3];
 
-    g_numField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 80, g_ui.item_h)];
+    g_numField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, g_ui.edit_w, g_ui.item_h)];
+    [g_numField setFont:[NSFont systemFontOfSize:UI_FONT_PT]];
     [g_numField setBezeled:YES];
     [g_numField setDrawsBackground:YES];
     [g_numField setEditable:YES];
     [g_numField setHidden:YES];
     [g_numField setTarget:view];
     [g_numField setAction:@selector(numFieldReturn:)];
+    [g_numField setDelegate:view];
     [g_menu3.contentView addSubview:g_numField];
 
     view.modalOK = NO;
     view.done = NO;
+    /* 设置窗口打开期间临时进入 Regular，使 ⌘⌥S / ⌘Tab 能找到并前置窗口；
+     * 关闭后恢复 Accessory，保持悬浮窗不抢演示软件焦点。 */
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     [NSApp activateIgnoringOtherApps:YES];
     [w makeKeyAndOrderFront:nil];
 
@@ -842,8 +858,9 @@ static void mac_show_menu3(int item)
     [g_menu2 orderOut:nil];
     [g_menu3 orderOut:nil];
     [w orderOut:nil];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     if (view.modalOK) g_settings = g_draft;
-    return view.modalOK;
+    return view.modalOK ? 1 : 0;
 }
 
 @end
@@ -857,7 +874,10 @@ static void mac_open_settings(void)
 {
     dispatch_async(dispatch_get_main_queue(), ^{
         SettingsController *sc = [[SettingsController alloc] init];
-        if ([sc run]) {
+        int result = [sc run];
+        if (result == 0) {
+            mac_quit();
+        } else if (result == 1) {
             core_start(&g_timer, &g_settings);
             write_temp(&g_timer.settings);
         }
@@ -884,11 +904,11 @@ static void mac_show_about(void)
     dispatch_async(dispatch_get_main_queue(), ^{
         NSAlert *alert = [[NSAlert alloc] init];
         [alert setAlertStyle:NSAlertStyleInformational];
-        [alert setMessageText:PT_STR_ABOUT_TITLE];
-        [alert setInformativeText:[NSString stringWithFormat:
-        PT_STR_ABOUT_BODY,
-        PPTCOUNTDOWN_VERSION_STRING, PT_STR_COPYRIGHT]];
-        [alert addButtonWithTitle:PT_STR_OK_ALERT];
+        [alert setMessageText:pt_nsstr(PT_ID_ABOUT_TITLE)];
+        [alert setInformativeText:mac_fmt(PT_ID_ABOUT_BODY_FMT,
+        [NSString stringWithUTF8String:PPTCOUNTDOWN_VERSION_STRING],
+        pt_nsstr(PT_ID_COPYRIGHT))];
+        [alert addButtonWithTitle:pt_nsstr(PT_ID_OK_ALERT)];
         [alert runModal];
     });
 }
@@ -951,12 +971,20 @@ static BOOL powerpoint_fullscreen_window(void)
         if (![app.bundleIdentifier isEqualToString:@"com.microsoft.Powerpoint"]) continue;
         NSDictionary *bounds = info[(id)kCGWindowBounds];
         if (!bounds) continue;
+        NSString *name = info[(id)kCGWindowName];
+        /* 放映窗口名含「幻灯片放映 / Slide Show」，或完整铺满某一屏；
+         * 普通编辑窗口即使最大化也不应仅凭 80% 占比被判为放映。 */
+        if (name && ([name containsString:@"幻灯片放映"] ||
+                     [name containsString:@"Slide Show"])) {
+            found = YES;
+            break;
+        }
         CGFloat w = [bounds[@"Width"] doubleValue];
         CGFloat h = [bounds[@"Height"] doubleValue];
         for (NSScreen *screen in [NSScreen screens]) {
             CGFloat sw = NSWidth([screen frame]);
             CGFloat sh = NSHeight([screen frame]);
-            if (w >= sw * 0.8 && h >= sh * 0.8) { found = YES; break; }
+            if (w >= sw - 2 && h >= sh - 2) { found = YES; break; }
         }
         if (found) break;
     }
@@ -1006,6 +1034,18 @@ static BOOL powerpoint_fullscreen_window(void)
     (void)notification;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 
+    /* 单实例：与 Windows 命名互斥体一致，已有同 bundle ID 进程则唤起并退出 */
+    NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
+    pid_t selfPid = [[NSProcessInfo processInfo] processIdentifier];
+    for (NSRunningApplication *other in
+         [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId]) {
+        if (other.processIdentifier != selfPid) {
+            [other activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+            [NSApp terminate:nil];
+            return;
+        }
+    }
+
     NSString *stateSource =
         @"tell application \"Microsoft PowerPoint\"\n"
         @"  get (slide state of slide show view of slide show window of active presentation) is slide show state running\n"
@@ -1028,7 +1068,7 @@ static BOOL powerpoint_fullscreen_window(void)
     core_init(&g_timer, &g_settings);
     core_start(&g_timer, &g_settings);
     write_temp(&g_timer.settings);
-    beepseq_start(&g_beepseq);
+    beepseq_clear(&g_beepseq);
 
     g_panelWidth = panel_width();
     [self createPanels];
@@ -1064,26 +1104,45 @@ static BOOL powerpoint_fullscreen_window(void)
     NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
     BOOL foreground = [front.bundleIdentifier isEqualToString:@"com.microsoft.Powerpoint"];
     BOOL byWindow = foreground && powerpoint_fullscreen_window();
+    BOOL scriptOK = NO;
     BOOL byScript = NO;
     if (foreground) {
         NSDictionary *error = nil;
         NSAppleEventDescriptor *result = [g_stateScript executeAndReturnError:&error];
         if (result) {
+            scriptOK = YES;
             byScript = [[[result stringValue] lowercaseString] isEqualToString:@"true"];
         }
     }
-    BOOL running = byWindow || byScript;
+    /* AppleScript 能明确读出放映状态就以它为准，窗口检测仅作脚本失败时的兜底 */
+    BOOL running = scriptOK ? byScript : byWindow;
     g_slideshowRunning = running;
     if (running) g_sawPresenter = YES;
 
     if (core_tick(&g_timer, running, foreground)) {
-        beepseq_start(&g_beepseq);
+        beepseq_start(&g_beepseq, g_timer.settings.sound_on);
     }
     beepseq_poll(&g_beepseq);
 
-    for (NSPanel *panel in g_panels) {
-        [panel setAlphaValue:g_timer.settings.opacity / 100.0];
-        [panel.contentView setNeedsDisplay:YES];
+    OverlaySig sig;
+    memset(&sig, 0, sizeof(sig));
+    core_format(&g_timer, sig.text, sizeof(sig.text));
+    sig.opacity = g_timer.settings.opacity;
+    sig.transparent = g_timer.settings.transparent_bg;
+    sig.blink_active = g_blinkActive;
+    memcpy(sig.fg, g_timer.settings.fg, 3);
+    memcpy(sig.bg, g_timer.settings.bg, 3);
+
+    BOOL first = !g_sig_valid;
+    BOOL alpha_changed = first || sig.opacity != g_last_sig.opacity;
+    BOOL redraw = first || memcmp(&sig, &g_last_sig, sizeof(sig)) != 0;
+    if (alpha_changed || redraw) {
+        g_last_sig = sig;
+        g_sig_valid = YES;
+        for (NSPanel *panel in g_panels) {
+            if (alpha_changed) [panel setAlphaValue:sig.opacity / 100.0];
+            if (redraw) [panel.contentView setNeedsDisplay:YES];
+        }
     }
 }
 
@@ -1091,16 +1150,18 @@ static BOOL powerpoint_fullscreen_window(void)
 {
     (void)timer;
     BOOL active = (g_timer.state == ST_BLINK && g_slideshowRunning);
+    BOOL changed = (active != g_blinkActive);
     g_blinkActive = active;
     BOOL show = YES;
     if (active) {
         g_blinkOn = !g_blinkOn;
         show = g_blinkOn;
     }
+    if (!changed && !active) return;
     for (NSPanel *panel in g_panels) {
         if (show) [panel orderFrontRegardless];
         else [panel orderOut:nil];
-        [panel.contentView setNeedsDisplay:YES];
+        if (show) [panel.contentView setNeedsDisplay:YES];
     }
 }
 

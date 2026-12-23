@@ -64,7 +64,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = (Select-String -Path src/version.h -Pattern 'PPTCOUNTDOWN_VERSION_STRING "([^"]+)"').Matches[0].Groups[1].Value
-          gh release upload "$env:GITHUB_REF_NAME" "$env:PT_OUT\pptcountdown_win_$version.zip" --clobber
+          $appName = (Select-String -Path src/version.h -Pattern 'PPTCOUNTDOWN_APP_NAME "([^"]+)"').Matches[0].Groups[1].Value
+          gh release upload "$env:GITHUB_REF_NAME" "$env:PT_OUT\${appName}_win_$version.zip" --clobber
 
   build-mac:
     name: Build macOS
@@ -93,7 +94,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION=$(grep '^#define PPTCOUNTDOWN_VERSION_STRING' src/version.h | cut -d '"' -f2)
-          gh release upload "$GITHUB_REF_NAME" "$PT_OUT/pptcountdown_mac_${VERSION}.zip" --clobber
+          APP_NAME=$(grep '^#define PPTCOUNTDOWN_APP_NAME ' src/version.h | cut -d '"' -f2)
+          gh release upload "$GITHUB_REF_NAME" "$PT_OUT/${APP_NAME}_mac_${VERSION}.zip" --clobber
 
   publish:
     name: Publish Checksums
@@ -103,11 +105,14 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Generate and upload checksums
         shell: bash
         run: |
+          APP_NAME=$(grep '^#define PPTCOUNTDOWN_APP_NAME ' src/version.h | cut -d '"' -f2)
           tmp=$(mktemp -d)
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$tmp" --pattern 'pptcountdown_*.zip'
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$tmp" --pattern "${APP_NAME}_*.zip"
           cd "$tmp"
           sha256sum *.zip > checksums.txt
           cat checksums.txt

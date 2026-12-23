@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>PPTCountdown</string>
+    <string>@APP_NAME@</string>
     <key>CFBundleDisplayName</key>
     <string>PPT倒计时</string>
     <key>CFBundleIdentifier</key>
     <string>local.pptcountdown</string>
     <key>CFBundleExecutable</key>
-    <string>pptcountdown</string>
+    <string>@APP_NAME@</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>

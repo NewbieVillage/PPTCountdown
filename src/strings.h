@@ -2,164 +2,99 @@
 #define PPTCOUNTDOWN_STRINGS_H
 
 /*
- * 平台无关的用户可见文案、选项表与校验范围。
- * 包含本头文件前，各平台定义字符串字面量前缀：
- *   Windows : #define PT_S(s) L##s
- *   macOS   : #define PT_NS_STRINGS 1 / #define PT_S(s) @s
- * 默认按 UTF-8 char * 展开。
- * 切换语言：编译时加 -DLOCALE_EN（默认 zh-CN）。
+ * 平台无关的用户可见文案与选项表，运行时可切换 zh-CN / EN。
+ * 所有字符串为 UTF-8 char *；Windows 通过 pt_wstr() 转为宽字符串，
+ * macOS 通过 pt_nsstr() 转为 NSString。格式串统一使用 %s / %d。
  */
-#ifndef PT_S
-#define PT_S(s) (s)
-#endif
-
-#if defined(PT_NS_STRINGS)
-#define PT_FMT_ABOUT_BODY  PT_S("PPT倒计时\n版本：%s\n%@")
-#define PT_FMT_ROW_ACTION  PT_S("%@ · 提示音%@")
-#else
-#define PT_FMT_ABOUT_BODY  PT_S("PPT倒计时\n版本：%s\n%s")
-#define PT_FMT_ROW_ACTION  PT_S("%s · 提示音%s")
-#endif
+#define PT_STRING_LIST(X) \
+    X(APP_NAME,           "PPT倒计时", "PPT Countdown") \
+    X(APP_TITLE_FMT,      "PPT倒计时 %s", "PPT Countdown %s") \
+    X(ABOUT_TITLE,        "关于 PPT倒计时", "About PPT Countdown") \
+    X(ABOUT_BODY_FMT,     "PPT倒计时\n版本：%s\n%s", "PPT Countdown\nVersion: %s\n%s") \
+    X(COPYRIGHT,          "版权所有 © 2026 新手村", "Copyright © 2026 NewbieVillage") \
+    X(OK_ALERT,           "好的", "OK") \
+    X(MENU_SETTINGS,      "设置", "Settings") \
+    X(MENU_RESET,         "重新开始", "Restart") \
+    X(MENU_EXIT,          "退出", "Exit") \
+    X(ROW_FMT,            "%s：%s", "%s: %s") \
+    X(ROW_TIME,           "时间", "Duration") \
+    X(ROW_COLOR,          "配色", "Colors") \
+    X(ROW_OPACITY,        "透明度", "Opacity") \
+    X(ROW_ACTION,         "到点动作", "End Action") \
+    X(DURATION_FMT,       "%d 分钟", "%d min") \
+    X(CUSTOM_TRANS_FMT,   "自定义透明 (%d,%d,%d)", "Custom transparent (%d,%d,%d)") \
+    X(CUSTOM_BG_FMT,      "自定义背景 (%d,%d,%d)", "Custom background (%d,%d,%d)") \
+    X(ROW_ACTION_FMT,     "%s · 提示音%s", "%s · Sound %s") \
+    X(CUSTOM,             "自定义…", "Custom…") \
+    X(SOUND_PROMPT,       "提示音", "Sound") \
+    X(SOUND_ON,           "开", "On") \
+    X(SOUND_OFF,          "关", "Off") \
+    X(YES,                "是", "Yes") \
+    X(NO,                 "否", "No") \
+    X(TRANSPARENT_BG,     "透明背景", "Transparent") \
+    X(PICK_BG,            "背景色…", "Background…") \
+    X(PICK_FG,            "文字色…", "Text color…") \
+    X(DONE,               "完成", "Done") \
+    X(CONFIRM_NUM,        "确定", "OK") \
+    X(BTN_DEFAULT,        "默认设置", "Defaults") \
+    X(BTN_ABOUT,          "关于", "About") \
+    X(BTN_OK,             "设置确认", "Confirm") \
+    X(BTN_EXIT,           "退出", "Exit") \
+    X(BTN_ZH,             "中文", "中文") \
+    X(BTN_EN,             "EN", "EN") \
+    X(DUR_3,  "3 分钟",  "3 min") \
+    X(DUR_5,  "5 分钟",  "5 min") \
+    X(DUR_10, "10 分钟", "10 min") \
+    X(DUR_15, "15 分钟", "15 min") \
+    X(DUR_20, "20 分钟", "20 min") \
+    X(DUR_30, "30 分钟", "30 min") \
+    X(OP_0,   "0",   "0") \
+    X(OP_20,  "20",  "20") \
+    X(OP_40,  "40",  "40") \
+    X(OP_60,  "60",  "60") \
+    X(OP_80,  "80",  "80") \
+    X(OP_100, "100", "100") \
+    X(ACT_EXIT,     "退出放映", "Exit slideshow") \
+    X(ACT_BLINK,    "闪烁提醒", "Flash reminder") \
+    X(ACT_NEGATIVE, "继续计时", "Keep counting") \
+    X(COLOR_WHITE,  "白字", "White") \
+    X(COLOR_BLACK,  "黑字", "Black") \
+    X(COLOR_RED,    "红字", "Red") \
+    X(COLOR_GREEN,  "绿字", "Green") \
+    X(COLOR_YELLOW, "黄字", "Yellow") \
+    X(COLOR_BLUE,   "蓝字", "Blue")
 
 #define PT_DURATION_MIN  1
 #define PT_DURATION_MAX  240
 #define PT_OPACITY_MIN   0
 #define PT_OPACITY_MAX   100
 
-#if defined(LOCALE_EN)
+#define PT_DURATION_VALUES(X) \
+    X(3,  DUR_3)  X(5,  DUR_5)  X(10, DUR_10) \
+    X(15, DUR_15) X(20, DUR_20) X(30, DUR_30)
 
-#define PT_STR_APP_NAME          PT_S("PPT Countdown")
-#define PT_STR_APP_TITLE_FMT     PT_S("PPT Countdown %s")
-#define PT_STR_ABOUT_TITLE       PT_S("About PPT Countdown")
-#define PT_STR_ABOUT_BODY        PT_FMT_ABOUT_BODY
-#define PT_STR_COPYRIGHT         PT_S("Copyright © 2026 NewbieVillage")
-#define PT_STR_OK_ALERT          PT_S("OK")
+#define PT_OPACITY_VALUES(X) \
+    X(0, OP_0) X(20, OP_20) X(40, OP_40) \
+    X(60, OP_60) X(80, OP_80) X(100, OP_100)
 
-#define PT_STR_MENU_SETTINGS     PT_S("Settings")
-#define PT_STR_MENU_RESET        PT_S("Reset Timer")
-#define PT_STR_MENU_EXIT         PT_S("Quit")
+#define PT_END_ACTION_VALUES(X) \
+    X(ACT_EXIT) X(ACT_BLINK) X(ACT_NEGATIVE)
 
-#define PT_STR_ROW_FMT           PT_S("%s: %s")
-#define PT_STR_ROW_TIME          PT_S("Duration")
-#define PT_STR_ROW_COLOR         PT_S("Colors")
-#define PT_STR_ROW_OPACITY       PT_S("Opacity")
-#define PT_STR_ROW_ACTION        PT_S("End Action")
-#define PT_STR_DURATION_FMT      PT_S("%d min")
-#define PT_STR_CUSTOM_TRANS_FMT  PT_S("Custom transparent (%d,%d,%d)")
-#define PT_STR_CUSTOM_BG_FMT     PT_S("Custom background (%d,%d,%d)")
-#define PT_STR_ROW_ACTION_FMT    PT_FMT_ROW_ACTION
+#define PT_COLOR_PRESET_VALUES(X) \
+    X(255,255,255, COLOR_WHITE)  \
+    X(0,0,0,       COLOR_BLACK)  \
+    X(255,64,64,   COLOR_RED)    \
+    X(0,255,0,     COLOR_GREEN)  \
+    X(255,255,64,  COLOR_YELLOW) \
+    X(96,160,255,  COLOR_BLUE)
 
-#define PT_STR_CUSTOM            PT_S("Custom…")
-#define PT_STR_SOUND_PROMPT      PT_S("Sound…")
-#define PT_STR_YES               PT_S("Yes")
-#define PT_STR_NO                PT_S("No")
-#define PT_STR_TRANSPARENT_BG    PT_S("Transparent")
-#define PT_STR_PICK_BG           PT_S("Background…")
-#define PT_STR_PICK_FG           PT_S("Text color…")
-#define PT_STR_DONE              PT_S("Done")
-#define PT_STR_CONFIRM_NUM       PT_S("OK")
+typedef enum {
+#define PT_STR_ENUM(id, zh, en) PT_ID_##id,
+    PT_STRING_LIST(PT_STR_ENUM)
+#undef PT_STR_ENUM
+    PT_STR_COUNT
+} PtStrId;
 
-#define PT_STR_BTN_DEFAULT       PT_S("Defaults")
-#define PT_STR_BTN_ABOUT         PT_S("About")
-#define PT_STR_BTN_OK            PT_S("Apply")
-#define PT_STR_BTN_CANCEL        PT_S("Cancel")
-
-#define PT_DURATIONS(X) \
-    X(3,  PT_S("3 min"))  \
-    X(5,  PT_S("5 min"))  \
-    X(10, PT_S("10 min")) \
-    X(15, PT_S("15 min")) \
-    X(20, PT_S("20 min")) \
-    X(30, PT_S("30 min"))
-
-#define PT_OPACITIES(X) \
-    X(0,   PT_S("0"))   \
-    X(20,  PT_S("20"))  \
-    X(40,  PT_S("40"))  \
-    X(60,  PT_S("60"))  \
-    X(80,  PT_S("80"))  \
-    X(100, PT_S("100"))
-
-#define PT_END_ACTIONS(X) \
-    X(PT_S("Exit slideshow")) \
-    X(PT_S("Flash reminder")) \
-    X(PT_S("Keep counting"))
-
-#define PT_COLOR_PRESETS(X) \
-    X(255,255,255, PT_S("White")) \
-    X(0,0,0,       PT_S("Black")) \
-    X(255,64,64,   PT_S("Red"))   \
-    X(0,255,0,     PT_S("Green")) \
-    X(255,255,64,  PT_S("Yellow")) \
-    X(96,160,255,  PT_S("Blue"))
-
-#else  /* zh-CN（默认） */
-
-#define PT_STR_APP_NAME          PT_S("PPT倒计时")
-#define PT_STR_APP_TITLE_FMT     PT_S("PPT倒计时 %s")
-#define PT_STR_ABOUT_TITLE       PT_S("关于 PPT倒计时")
-#define PT_STR_ABOUT_BODY        PT_FMT_ABOUT_BODY
-#define PT_STR_COPYRIGHT         PT_S("版权所有 © 2026 新手村")
-#define PT_STR_OK_ALERT          PT_S("好的")
-
-#define PT_STR_MENU_SETTINGS     PT_S("设置")
-#define PT_STR_MENU_RESET        PT_S("重置计时")
-#define PT_STR_MENU_EXIT         PT_S("退出")
-
-#define PT_STR_ROW_FMT           PT_S("%s：%s")
-#define PT_STR_ROW_TIME          PT_S("时间")
-#define PT_STR_ROW_COLOR         PT_S("配色")
-#define PT_STR_ROW_OPACITY       PT_S("透明度")
-#define PT_STR_ROW_ACTION        PT_S("到点动作")
-#define PT_STR_DURATION_FMT      PT_S("%d 分钟")
-#define PT_STR_CUSTOM_TRANS_FMT  PT_S("自定义透明 (%d,%d,%d)")
-#define PT_STR_CUSTOM_BG_FMT     PT_S("自定义背景 (%d,%d,%d)")
-#define PT_STR_ROW_ACTION_FMT    PT_FMT_ROW_ACTION
-
-#define PT_STR_CUSTOM            PT_S("自定义…")
-#define PT_STR_SOUND_PROMPT      PT_S("提示音…")
-#define PT_STR_YES               PT_S("是")
-#define PT_STR_NO                PT_S("否")
-#define PT_STR_TRANSPARENT_BG    PT_S("透明背景")
-#define PT_STR_PICK_BG           PT_S("背景色…")
-#define PT_STR_PICK_FG           PT_S("文字色…")
-#define PT_STR_DONE              PT_S("完成")
-#define PT_STR_CONFIRM_NUM       PT_S("确定")
-
-#define PT_STR_BTN_DEFAULT       PT_S("默认设置")
-#define PT_STR_BTN_ABOUT         PT_S("关于")
-#define PT_STR_BTN_OK            PT_S("确认修改")
-#define PT_STR_BTN_CANCEL        PT_S("取消")
-
-#define PT_DURATIONS(X) \
-    X(3,  PT_S("3 分钟"))  \
-    X(5,  PT_S("5 分钟"))  \
-    X(10, PT_S("10 分钟")) \
-    X(15, PT_S("15 分钟")) \
-    X(20, PT_S("20 分钟")) \
-    X(30, PT_S("30 分钟"))
-
-#define PT_OPACITIES(X) \
-    X(0,   PT_S("0"))   \
-    X(20,  PT_S("20"))  \
-    X(40,  PT_S("40"))  \
-    X(60,  PT_S("60"))  \
-    X(80,  PT_S("80"))  \
-    X(100, PT_S("100"))
-
-#define PT_END_ACTIONS(X) \
-    X(PT_S("退出放映")) \
-    X(PT_S("闪烁提醒")) \
-    X(PT_S("继续计时"))
-
-#define PT_COLOR_PRESETS(X) \
-    X(255,255,255, PT_S("白字")) \
-    X(0,0,0,       PT_S("黑字")) \
-    X(255,64,64,   PT_S("红字")) \
-    X(0,255,0,     PT_S("绿字")) \
-    X(255,255,64,  PT_S("黄字")) \
-    X(96,160,255,  PT_S("蓝字"))
-
-#endif
+typedef enum { PT_LANG_ZH = 0, PT_LANG_EN = 1 } PtLang;
 
 #endif

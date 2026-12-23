@@ -111,7 +111,7 @@ bool core_tick(TimerCore *tc, bool slideshow_active, bool foreground)
             tc->deadline_ms = now + (int64_t)tc->settings.duration_min * 60000;
             tc->paused = false;
             tc->negative_mode = false;
-                }
+        }
         return false;
 
     case ST_RUNNING:
@@ -207,10 +207,17 @@ void core_format(const TimerCore *tc, char *buf, size_t len)
     }
 }
 
-void beepseq_start(BeepSeq *b)
+void beepseq_start(BeepSeq *b, bool sound_on)
 {
+    if (!sound_on) { beepseq_clear(b); return; }
     b->start_ms = core_now_ms();
     b->fired = 0;
+}
+
+void beepseq_clear(BeepSeq *b)
+{
+    b->start_ms = 0;
+    b->fired = 9;
 }
 
 void beepseq_poll(BeepSeq *b)

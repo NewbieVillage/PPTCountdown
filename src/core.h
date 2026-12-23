@@ -56,7 +56,8 @@ int core_seconds(const TimerCore *tc);
 void core_format(const TimerCore *tc, char *buf, size_t len);
 int64_t core_now_ms(void);
 
-void beepseq_start(BeepSeq *b);
+void beepseq_start(BeepSeq *b, bool sound_on);
+void beepseq_clear(BeepSeq *b);
 void beepseq_poll(BeepSeq *b);
 
 void platform_beep(void);
