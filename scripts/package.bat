@@ -1,8 +1,8 @@
 @echo off
 setlocal
 cd /d "%~dp0.."
-for /f "tokens=3" %%v in ('findstr /R "^#define PPTCOUNTDOWN_VERSION_STRING " src\version.h') do set VERSION=%%~v
-for /f "tokens=3" %%n in ('findstr /R "^#define PPTCOUNTDOWN_APP_NAME " src\version.h') do set APP_NAME=%%~n
+for /f "tokens=3" %%v in ('findstr /C:"#define PPTCOUNTDOWN_VERSION_STRING " src\version.h') do set VERSION=%%~v
+for /f "tokens=3" %%n in ('findstr /C:"#define PPTCOUNTDOWN_APP_NAME " src\version.h') do set APP_NAME=%%~n
 if "%VERSION%"=="" (
   echo error: cannot read version from src\version.h
   exit /b 1

@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0.."
-for /f "tokens=3" %%n in ('findstr /R "^#define PPTCOUNTDOWN_APP_NAME " src\version.h') do set APP_NAME=%%~n
+for /f "tokens=3" %%n in ('findstr /C:"#define PPTCOUNTDOWN_APP_NAME " src\version.h') do set APP_NAME=%%~n
 if "%APP_NAME%"=="" (
   echo error: cannot read app name from src\version.h
   exit /b 1
