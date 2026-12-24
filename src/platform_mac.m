@@ -8,12 +8,13 @@
 #include "ui.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define UI_FONT_PT       22.0
+#define UI_FONT_PT_SMALL (22.0 * 2.0 / 3.0)
 #define PRESET_COUNT     PT_PRESET_COUNT
 
 static TimerCore g_timer;
@@ -24,11 +25,13 @@ static NSAppleScript *g_exitScript;
 static NSMutableArray<NSPanel *> *g_panels;
 static NSTimer *g_pollTimer;
 static EventHotKeyRef g_hkS, g_hkR, g_hkQ;
-static int g_rightMargin = 8;
-static int g_topMargin = 8;
+static int g_rightMargin = PT_OVERLAY_MARGIN;
+static int g_topMargin = PT_OVERLAY_MARGIN;
 static BOOL g_blinkActive = NO;
-static const CGFloat kPanelHeight = 72.0;
 static CGFloat g_panelWidth = 200.0;
+static int64_t g_stateCheckMs = 0;
+static bool g_stateCached = false;
+static bool g_stateChecked = false;
 
 static UiLayout g_ui;
 static int g_openRow = -1;
@@ -40,6 +43,7 @@ static NSWindow *g_settingsWindow;
 static NSTextField *g_numField;
 
 static void mac_open_settings(void);
+static void mac_rebuild_panels(void);
 static void mac_reset(void);
 static void mac_quit(void);
 static void mac_show_about(void);
@@ -127,13 +131,20 @@ static BOOL powerpoint_fullscreen_window(void)
 static bool mac_slideshow_active(void)
 {
     if (!mac_foreground()) return false;
+    /* 显示刷新仍为 100ms，AppleScript 放映状态查询节流到 300ms，避免主线程频繁跨进程调用 */
+    int64_t now = mac_now_ms();
+    if (g_stateChecked && now - g_stateCheckMs < 300) return g_stateCached;
+    g_stateChecked = true;
+    g_stateCheckMs = now;
     BOOL byWindow = powerpoint_fullscreen_window();
     NSDictionary *error = nil;
     NSAppleEventDescriptor *result = [g_stateScript executeAndReturnError:&error];
     if (result) {
-        return [[[result stringValue] lowercaseString] isEqualToString:@"true"] ? true : false;
+        g_stateCached = [[[result stringValue] lowercaseString] isEqualToString:@"true"];
+    } else {
+        g_stateCached = byWindow ? true : false;
     }
-    return byWindow ? true : false;
+    return g_stateCached;
 }
 
 static bool mac_presenter_exists(void)
@@ -143,7 +154,18 @@ static bool mac_presenter_exists(void)
     return apps.count > 0;
 }
 
-static void mac_beep(void) { NSBeep(); }
+static void mac_beep(void)
+{
+    static NSSound *ding = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ding = [NSSound soundNamed:@"Glass"]; });
+    if (ding) {
+        [ding stop];
+        [ding play];
+    } else {
+        NSBeep();
+    }
+}
 
 static void mac_exit_slideshow(void)
 {
@@ -168,10 +190,21 @@ static void mac_temp_remove(void)
     remove([ppt_temp_path() fileSystemRepresentation]);
 }
 
+static CGFloat ui_font_pt_for(const Settings *s)
+{
+    /* 小≈14.7pt，中=22pt（原 macOS 字号），大≈29.3pt，与 Windows 三档等比 */
+    return UI_FONT_PT_SMALL * ui_font_scale(s);
+}
+
+static CGFloat ui_font_pt(void)
+{
+    return ui_font_pt_for(&g_draft);
+}
+
 static double mac_text_width(const char *utf8)
 {
     NSString *s = [NSString stringWithUTF8String:utf8];
-    NSDictionary *attrs = @{ NSFontAttributeName: [NSFont systemFontOfSize:UI_FONT_PT] };
+    NSDictionary *attrs = @{ NSFontAttributeName: [NSFont systemFontOfSize:ui_font_pt()] };
     return [s sizeWithAttributes:attrs].width;
 }
 
@@ -180,10 +213,11 @@ static CorePlatform g_core_ops = {
     mac_beep, mac_exit_slideshow, mac_temp_write, mac_temp_remove
 };
 
-static UiMetricsOps g_ui_ops = { UI_FONT_PT, 70, mac_text_width };
+static UiMetricsOps g_ui_ops = { UI_FONT_PT_SMALL, 70, mac_text_width };
 
 static void refresh_layout(void)
 {
+    g_ui_ops.font_size = ui_font_pt();
     ui_layout(&g_ui, &g_draft, g_openRow, g_thirdKind, &g_ui_ops);
 }
 
@@ -195,9 +229,14 @@ static NSFont *timer_font(CGFloat size)
     return [NSFont monospacedDigitSystemFontOfSize:size weight:NSFontWeightBold];
 }
 
+static CGFloat panel_height(void)
+{
+    return PT_OVERLAY_H * ui_timer_font_scale(&g_settings);
+}
+
 static CGFloat panel_width(void)
 {
-    NSDictionary *attrs = @{ NSFontAttributeName: timer_font(kPanelHeight - 2.0) };
+    NSDictionary *attrs = @{ NSFontAttributeName: timer_font(panel_height() - 2.0) };
     CGFloat w = [@"4:00:00" sizeWithAttributes:attrs].width;
     return w + 12.0;
 }
@@ -233,7 +272,7 @@ static void sync_drag(NSWindow *win, CGFloat newX, CGFloat newY)
 
 static void snap_top(void)
 {
-    g_topMargin = 8;
+    g_topMargin = PT_OVERLAY_MARGIN;
     place_panels();
 }
 
@@ -332,11 +371,17 @@ static void snap_top(void)
 - (void)rightMouseDown:(NSEvent *)event
 {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
-    [menu addItemWithTitle:pt_nsstr(PT_ID_MENU_SETTINGS) action:@selector(menuSettings:) keyEquivalent:@""];
-    [menu addItemWithTitle:pt_nsstr(PT_ID_MENU_RESET) action:@selector(menuReset:) keyEquivalent:@""];
-    [menu addItem:[NSMenuItem separatorItem]];
-    [menu addItemWithTitle:pt_nsstr(PT_ID_MENU_EXIT) action:@selector(menuQuit:) keyEquivalent:@""];
-    for (NSMenuItem *item in [menu itemArray]) [item setTarget:self];
+    NSFont *font = [NSFont menuFontOfSize:ui_font_pt_for(&g_settings)];
+    NSDictionary *attrs = font ? @{ NSFontAttributeName: font } : nil;
+    PtStrId ids[3] = { PT_ID_MENU_SETTINGS, PT_ID_MENU_RESET, PT_ID_MENU_EXIT };
+    SEL actions[3] = { @selector(menuSettings:), @selector(menuReset:), @selector(menuQuit:) };
+    for (int i = 0; i < 3; i++) {
+        if (i == 2) [menu addItem:[NSMenuItem separatorItem]];
+        NSString *title = pt_nsstr(ids[i]);
+        NSMenuItem *item = [menu addItemWithTitle:title action:actions[i] keyEquivalent:@""];
+        [item setTarget:self];
+        if (attrs) [item setAttributedTitle:[[NSAttributedString alloc] initWithString:title attributes:attrs]];
+    }
     [NSMenu popUpContextMenu:menu withEvent:event forView:self];
 }
 
@@ -363,6 +408,7 @@ static void snap_top(void)
 @property (nonatomic, assign) BOOL modalOK;
 @property (nonatomic, assign) BOOL modalQuit;
 @property (nonatomic, assign) BOOL done;
+- (void)applyLayout;
 @end
 
 @interface SettingsController : NSObject
@@ -382,11 +428,15 @@ static NSString *mac_row_value(int row)
 
 /* NSString stringWithFormat: 的 %s 按系统默认 C 编码解析，不能直接传 UTF-8 中文；
  * 统一把共享格式串的 %s 换成 %@，参数全部使用 NSString。 */
-static NSString *mac_fmt(PtStrId id, NSString *a, NSString *b)
+static NSString *mac_fmt(PtStrId id, ...)
 {
     NSString *fmt = [pt_nsstr(id) stringByReplacingOccurrencesOfString:@"%s"
                                                             withString:@"%@"];
-    return [NSString stringWithFormat:fmt, a, b];
+    va_list args;
+    va_start(args, id);
+    NSString *out = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    return out;
 }
 
 static NSString *mac_row_line(int row)
@@ -399,7 +449,7 @@ static BOOL mac_menu2_child(int row, int k) { return pt_menu2_has_child(row, k);
 static NSString *mac_menu3_text(int k) { return pt_nsstr(pt_menu3_label(g_thirdKind, k)); }
 
 static void mac_draw_btn(UiBox b, NSString *text, BOOL sel,
-                         const unsigned char *fgOnly)
+                         const unsigned char *fgOnly, BOOL center)
 {
     NSRect r = mac_box(b);
     [[NSColor colorWithCalibratedRed:(sel ? 0.13 : 0.95)
@@ -420,9 +470,10 @@ static void mac_draw_btn(UiBox b, NSString *text, BOOL sel,
     }
     NSDictionary *attrs = @{
         NSForegroundColorAttributeName: sel ? [NSColor whiteColor] : [NSColor darkGrayColor],
-        NSFontAttributeName: [NSFont systemFontOfSize:UI_FONT_PT]
+        NSFontAttributeName: [NSFont systemFontOfSize:ui_font_pt()]
     };
     NSSize s = [text sizeWithAttributes:attrs];
+    if (center) tx = NSMinX(r) + (NSWidth(r) - s.width) / 2.0;
     [text drawAtPoint:NSMakePoint(tx, NSMidY(r) - s.height / 2.0) withAttributes:attrs];
 }
 
@@ -472,7 +523,7 @@ static void mac_show_menu3(int item)
         [g_numField setHidden:NO];
         [g_numField setFrame:NSMakeRect(g_ui.pad, eb.y, g_ui.edit_w, g_ui.item_h)];
         [g_numField setStringValue:[NSString stringWithFormat:@"%d",
-            g_openRow == 0 ? g_draft.duration_min : g_draft.opacity]];
+            g_openRow == PT_ROW_TIME ? g_draft.duration_min : g_draft.opacity]];
         [[g_menu3 firstResponder] resignFirstResponder];
         [g_menu3 makeKeyAndOrderFront:nil];
         [g_menu3 makeFirstResponder:g_numField];
@@ -504,8 +555,8 @@ static void mac_show_menu3(int item)
             BOOL sel = (mac_menu2_child(g_openRow, k) && g_openLevel == 2)
                        || pt_menu2_selected(g_openRow, k, &g_draft);
             mac_draw_btn(b, label, sel,
-                         g_openRow == 1 && k < PRESET_COUNT ? pt_presets()[k].fg : NULL);
-            if (g_openRow == 3 && k == 2) {
+                         g_openRow == PT_ROW_COLOR && k < PRESET_COUNT ? pt_presets()[k].fg : NULL, NO);
+            if (g_openRow == PT_ROW_ACTION && k == 2) {
                 NSRect sep = NSMakeRect(b.x + g_ui.gap, b.y + b.h + 1,
                                         b.w - 2 * g_ui.gap, 1);
                 [[NSColor colorWithCalibratedWhite:0.75 alpha:1.0] setFill];
@@ -517,10 +568,10 @@ static void mac_show_menu3(int item)
         int n = pt_menu3_count(g_thirdKind);
         for (int k = 0; k < n; k++) {
             UiBox b = g_ui.menu3_items[k];
-            if (g_thirdKind == 0 && k == 0) mac_draw_btn(b, pt_nsstr(PT_ID_CONFIRM_NUM), NO, NULL);
+            if (g_thirdKind == 0 && k == 0) mac_draw_btn(b, pt_nsstr(PT_ID_CONFIRM_NUM), NO, NULL, NO);
             else mac_draw_btn(b, mac_menu3_text(k),
                     (g_thirdKind == 1 && k == 0 && g_draft.transparent_bg)
-                    || (g_thirdKind == 2 && g_draft.sound_on == (k == 0)), NULL);
+                    || (g_thirdKind == 2 && g_draft.sound_on == (k == 0)), NULL, NO);
         }
     }
 }
@@ -535,11 +586,13 @@ static void mac_show_menu3(int item)
         for (int k = 0; k < n; k++) {
             if (!mac_hit(g_ui.menu2_items[k], p)) continue;
             if (mac_menu2_child(g_openRow, k)) {
-                g_thirdKind = (g_openRow == 3) ? 2 : (g_openRow == 1 ? 1 : 0);
+                g_thirdKind = (g_openRow == PT_ROW_ACTION) ? 2 : (g_openRow == PT_ROW_COLOR ? 1 : 0);
                 mac_show_menu3(k);
             } else {
-                ui_apply_menu2(&g_draft, g_openRow, k);
+                int row = g_openRow;
+                ui_apply_menu2(&g_draft, row, k);
                 mac_close_menus(sv);
+                if (row == PT_ROW_UI_FONT) [sv applyLayout];
             }
             return;
         }
@@ -550,8 +603,8 @@ static void mac_show_menu3(int item)
             if (!mac_hit(g_ui.menu3_items[k], p)) continue;
             if (g_thirdKind == 0) {
                 int v = 0;
-                int min = (g_openRow == 0) ? PT_DURATION_MIN : PT_OPACITY_MIN;
-                int max = (g_openRow == 0) ? PT_DURATION_MAX : PT_OPACITY_MAX;
+                int min = (g_openRow == PT_ROW_TIME) ? PT_DURATION_MIN : PT_OPACITY_MIN;
+                int max = (g_openRow == PT_ROW_TIME) ? PT_DURATION_MAX : PT_OPACITY_MAX;
                 if (!ui_parse_custom_int([[g_numField stringValue] UTF8String], min, max, &v)) {
                     NSBeep(); return;
                 }
@@ -603,28 +656,39 @@ static void mac_show_menu3(int item)
     [[NSColor whiteColor] setFill];
     NSRectFill([self bounds]);
     for (int i = 0; i < PT_ROW_COUNT; i++) {
-        mac_draw_btn(g_ui.rows[i], mac_row_line(i), g_openRow == i, NULL);
+        mac_draw_btn(g_ui.rows[i], mac_row_line(i), g_openRow == i, NULL, NO);
     }
-    mac_draw_btn(g_ui.b_default, pt_nsstr(PT_ID_BTN_DEFAULT), NO, NULL);
-    mac_draw_btn(g_ui.b_ok, pt_nsstr(PT_ID_BTN_OK), YES, NULL);
-    mac_draw_btn(g_ui.b_cancel, pt_nsstr(PT_ID_BTN_EXIT), NO, NULL);
-    mac_draw_btn(g_ui.b_about, pt_nsstr(PT_ID_BTN_ABOUT), NO, NULL);
-    mac_draw_btn(g_ui.b_zh, pt_nsstr(PT_ID_BTN_ZH), pt_lang() == PT_LANG_ZH, NULL);
-    mac_draw_btn(g_ui.b_en, pt_nsstr(PT_ID_BTN_EN), pt_lang() == PT_LANG_EN, NULL);
+    mac_draw_btn(g_ui.b_zh, pt_nsstr(PT_ID_BTN_ZH), pt_lang() == PT_LANG_ZH, NULL, YES);
+    mac_draw_btn(g_ui.b_en, pt_nsstr(PT_ID_BTN_EN), pt_lang() == PT_LANG_EN, NULL, YES);
+    mac_draw_btn(g_ui.b_readme, pt_nsstr(PT_ID_BTN_README), NO, NULL, YES);
+    int active = ui_profile_index(&g_draft);
+    for (int i = 0; i < PT_PROFILE_COUNT; i++) {
+        mac_draw_btn(g_ui.b_preset[i],
+                     pt_nsstr((PtStrId)(PT_ID_BTN_PROFILE_GENTLE + i)), active == i, NULL, YES);
+    }
+    mac_draw_btn(g_ui.b_ok, pt_nsstr(PT_ID_BTN_OK), YES, NULL, YES);
+    mac_draw_btn(g_ui.b_cancel, pt_nsstr(PT_ID_BTN_EXIT), NO, NULL, YES);
+    mac_draw_btn(g_ui.b_about, pt_nsstr(PT_ID_BTN_ABOUT), NO, NULL, YES);
+}
+
+- (void)applyLayout
+{
+    refresh_layout();
+    [g_numField setFont:[NSFont systemFontOfSize:ui_font_pt()]];
+    [g_settingsWindow setContentSize:NSMakeSize(g_ui.main_w, g_ui.main_h)];
+    [self setFrame:NSMakeRect(0, 0, g_ui.main_w, g_ui.main_h)];
+    [g_settingsWindow setTitle:mac_fmt(PT_ID_APP_TITLE_FMT,
+        [NSString stringWithUTF8String:PPTCOUNTDOWN_VERSION_STRING])];
+    [self setNeedsDisplay:YES];
+    [g_menu2.contentView setNeedsDisplay:YES];
+    [g_menu3.contentView setNeedsDisplay:YES];
 }
 
 - (void)applyLang:(PtLang)lang
 {
     pt_set_lang(lang);
     mac_close_menus(self);
-    refresh_layout();
-    [g_settingsWindow setContentSize:NSMakeSize(g_ui.main_w, g_ui.main_h)];
-    [self setFrame:NSMakeRect(0, 0, g_ui.main_w, g_ui.main_h)];
-    [g_settingsWindow setTitle:mac_fmt(PT_ID_APP_TITLE_FMT,
-        [NSString stringWithUTF8String:PPTCOUNTDOWN_VERSION_STRING], nil)];
-    [self setNeedsDisplay:YES];
-    [g_menu2.contentView setNeedsDisplay:YES];
-    [g_menu3.contentView setNeedsDisplay:YES];
+    [self applyLayout];
 }
 
 - (BOOL)control:(NSControl *)control textShouldBeginEditing:(NSText *)fieldEditor
@@ -653,8 +717,8 @@ replacementString:(NSString *)string
     (void)sender;
     if (g_thirdKind != 0) return;
     int v = 0;
-    int min = (g_openRow == 0) ? PT_DURATION_MIN : PT_OPACITY_MIN;
-    int max = (g_openRow == 0) ? PT_DURATION_MAX : PT_OPACITY_MAX;
+    int min = (g_openRow == PT_ROW_TIME) ? PT_DURATION_MIN : PT_OPACITY_MIN;
+    int max = (g_openRow == PT_ROW_TIME) ? PT_DURATION_MAX : PT_OPACITY_MAX;
     if (!ui_parse_custom_int([[g_numField stringValue] UTF8String], min, max, &v)) {
         NSBeep(); return;
     }
@@ -665,12 +729,24 @@ replacementString:(NSString *)string
 - (void)mouseDown:(NSEvent *)event
 {
     NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
-    if (mac_hit(g_ui.b_default, p)) { settings_defaults(&g_draft); mac_close_menus(self); return; }
-    if (mac_hit(g_ui.b_about, p)) { mac_show_about(); return; }
     if (mac_hit(g_ui.b_zh, p)) { [self applyLang:PT_LANG_ZH]; return; }
     if (mac_hit(g_ui.b_en, p)) { [self applyLang:PT_LANG_EN]; return; }
+    if (mac_hit(g_ui.b_readme, p)) {
+        NSString *url = [NSString stringWithUTF8String:PPTCOUNTDOWN_GITHUB_README_URL];
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
+        return;
+    }
     if (mac_hit(g_ui.b_ok, p)) { self.modalOK = YES; self.done = YES; return; }
     if (mac_hit(g_ui.b_cancel, p)) { self.modalQuit = YES; self.done = YES; return; }
+    if (mac_hit(g_ui.b_about, p)) { mac_show_about(); return; }
+    for (int i = 0; i < PT_PROFILE_COUNT; i++) {
+        if (mac_hit(g_ui.b_preset[i], p)) {
+            ui_apply_profile(&g_draft, i);
+            mac_close_menus(self);
+            [self applyLayout];
+            return;
+        }
+    }
     for (int i = 0; i < PT_ROW_COUNT; i++) {
         if (mac_hit(g_ui.rows[i], p)) {
             if (g_openRow == i) mac_close_menus(self);
@@ -733,7 +809,7 @@ replacementString:(NSString *)string
     [g_menu3 setContentView:m3];
 
     g_numField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, g_ui.edit_w, g_ui.item_h)];
-    [g_numField setFont:[NSFont systemFontOfSize:UI_FONT_PT]];
+    [g_numField setFont:[NSFont systemFontOfSize:ui_font_pt()]];
     /* 设置界面整体为浅色，强制 Aqua 外观，避免深色模式下白字浅底不可读 */
     [g_numField setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameAqua]];
     [g_numField setTextColor:[NSColor blackColor]];
@@ -816,6 +892,7 @@ static void mac_open_settings(void)
         } else if (result == 1) {
             core_start(&g_timer, &g_settings);
             g_core_ops.temp_write(&g_timer.settings);
+            mac_rebuild_panels();
         }
     });
 }
@@ -835,6 +912,19 @@ static void mac_quit(void)
     });
 }
 
+@interface AboutLinkHandler : NSObject <NSTextViewDelegate>
+@property (nonatomic, strong) NSURL *url;
+@end
+
+@implementation AboutLinkHandler
+- (BOOL)textView:(NSTextView *)textView clickedOnLink:(id)link atIndex:(NSUInteger)charIndex
+{
+    (void)textView; (void)link; (void)charIndex;
+    [[NSWorkspace sharedWorkspace] openURL:self.url];
+    return YES;
+}
+@end
+
 static void mac_show_about(void)
 {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -842,10 +932,41 @@ static void mac_show_about(void)
         [alert setAlertStyle:NSAlertStyleInformational];
         [alert setMessageText:pt_nsstr(PT_ID_ABOUT_TITLE)];
         [alert setInformativeText:mac_fmt(PT_ID_ABOUT_BODY_FMT,
-        [NSString stringWithUTF8String:PPTCOUNTDOWN_VERSION_STRING],
-        pt_nsstr(PT_ID_COPYRIGHT))];
+            [NSString stringWithUTF8String:PPTCOUNTDOWN_VERSION_STRING],
+            pt_nsstr(PT_ID_COPYRIGHT))];
         [alert addButtonWithTitle:pt_nsstr(PT_ID_OK_ALERT)];
+
+        NSString *path = [NSString stringWithUTF8String:PPTCOUNTDOWN_GITHUB_PATH];
+        NSURL *url = [NSURL URLWithString:
+            [NSString stringWithUTF8String:PPTCOUNTDOWN_GITHUB_README_URL]];
+        AboutLinkHandler *handler = [[AboutLinkHandler alloc] init];
+        handler.url = url;
+        NSTextView *linkView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 360, 22)];
+        [linkView setEditable:NO];
+        [linkView setSelectable:YES];
+        [linkView setDrawsBackground:NO];
+        [linkView setTextContainerInset:NSZeroSize];
+        NSColor *bodyColor = [NSColor textColor];
+        NSDictionary *attrs = @{
+            NSLinkAttributeName: url,
+            NSForegroundColorAttributeName: bodyColor,
+            NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
+            NSFontAttributeName: [NSFont systemFontOfSize:13]
+        };
+        /* NSTextView 默认 linkTextAttributes 会把链接染成蓝色，需显式覆盖 */
+        [linkView setLinkTextAttributes:@{
+            NSForegroundColorAttributeName: bodyColor,
+            NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
+            NSCursorAttributeName: [NSCursor pointingHandCursor]
+        }];
+        NSString *label = [NSString stringWithFormat:@"%@%@",
+            pt_nsstr(PT_ID_GITHUB_LABEL), path];
+        [[linkView textStorage] setAttributedString:
+            [[NSAttributedString alloc] initWithString:label attributes:attrs]];
+        [linkView setDelegate:handler];
+        [alert setAccessoryView:linkView];
         [alert runModal];
+        (void)handler; /* 保持 delegate 在模态期间存活 */
     });
 }
 
@@ -889,12 +1010,13 @@ static void register_hotkeys(void)
 {
     g_panels = [NSMutableArray array];
     NSArray<NSScreen *> *screens = [NSScreen screens];
-    int count = (int)MIN(2, (int)screens.count);
+    int count = (int)screens.count;
     for (int i = 0; i < count; i++) {
         NSScreen *screen = screens[i];
+        if (!g_settings.show_ext && ![screen isEqual:[NSScreen mainScreen]]) continue;
         NSRect sf = [screen frame];
         NSPanel *panel = [[NSPanel alloc]
-            initWithContentRect:NSMakeRect(0, 0, g_panelWidth, kPanelHeight)
+            initWithContentRect:NSMakeRect(0, 0, g_panelWidth, panel_height())
                       styleMask:NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskBorderless
                         backing:NSBackingStoreBuffered
                           defer:NO
@@ -908,13 +1030,21 @@ static void register_hotkeys(void)
         [panel setOpaque:NO];
         [panel setBackgroundColor:[NSColor clearColor]];
         [panel setContentView:[[TimerView alloc] initWithFrame:
-            NSMakeRect(0, 0, g_panelWidth, kPanelHeight)]];
+            NSMakeRect(0, 0, g_panelWidth, panel_height())]];
         CGFloat x = NSMaxX(sf) - g_rightMargin - g_panelWidth;
-        CGFloat y = NSMaxY(sf) - g_topMargin - kPanelHeight;
+        CGFloat y = NSMaxY(sf) - g_topMargin - panel_height();
         [panel setFrameOrigin:NSMakePoint(x, y)];
         [panel orderFrontRegardless];
         [g_panels addObject:panel];
     }
+}
+
+- (void)rebuildPanels
+{
+    g_panelWidth = panel_width();
+    for (NSPanel *panel in g_panels) [panel orderOut:nil];
+    [g_panels removeAllObjects];
+    [self createPanels];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification
@@ -998,6 +1128,12 @@ static void register_hotkeys(void)
             if (show) [panel.contentView setNeedsDisplay:YES];
         }
     }
+}
+
+static void mac_rebuild_panels(void)
+{
+    AppDelegate *d = (AppDelegate *)[NSApp delegate];
+    [d rebuildPanels];
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification

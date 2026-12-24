@@ -12,6 +12,12 @@ typedef enum {
 } EndAction;
 
 typedef enum {
+    FONT_SMALL = 0,
+    FONT_MEDIUM = 1,
+    FONT_LARGE = 2
+} FontSize;
+
+typedef enum {
     ST_SETUP = 0,
     ST_READY = 1,
     ST_RUNNING = 2,
@@ -29,6 +35,9 @@ typedef struct {
     int opacity;
     EndAction end_action;
     bool sound_on;
+    bool show_ext;
+    FontSize font_size;
+    FontSize timer_font_size;
 } Settings;
 
 typedef struct {

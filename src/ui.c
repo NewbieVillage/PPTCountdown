@@ -96,7 +96,8 @@ int pt_preset_index(const Settings *s)
 PtStrId pt_row_title(int row)
 {
     static const PtStrId titles[PT_ROW_COUNT] = {
-        PT_ID_ROW_TIME, PT_ID_ROW_COLOR, PT_ID_ROW_OPACITY, PT_ID_ROW_ACTION
+        PT_ID_ROW_TIME, PT_ID_ROW_COLOR, PT_ID_ROW_OPACITY,
+        PT_ID_ROW_EXT, PT_ID_ROW_FONT, PT_ID_ROW_TIMER_FONT, PT_ID_ROW_ACTION
     };
     if (row < 0 || row >= PT_ROW_COUNT) return PT_ID_ROW_TIME;
     return titles[row];
@@ -106,10 +107,10 @@ void pt_row_value(int row, const Settings *s, char *buf, size_t len)
 {
     if (!buf || len == 0) return;
     switch (row) {
-    case 0:
+    case PT_ROW_TIME:
         snprintf(buf, len, pt_str(PT_ID_ROW_TIME_FMT), s->duration_min);
         break;
-    case 1: {
+    case PT_ROW_COLOR: {
         int p = pt_preset_index(s);
         if (p < PT_PRESET_COUNT) snprintf(buf, len, "%s", pt_str(k_presets[p].name));
         else if (s->transparent_bg)
@@ -120,8 +121,17 @@ void pt_row_value(int row, const Settings *s, char *buf, size_t len)
                      s->bg[0], s->bg[1], s->bg[2]);
         break;
     }
-    case 2:
+    case PT_ROW_OPACITY:
         snprintf(buf, len, pt_str(PT_ID_ROW_OPACITY_FMT), s->opacity);
+        break;
+    case PT_ROW_EXT:
+        snprintf(buf, len, "%s", pt_str(s->show_ext ? PT_ID_EXT_ON : PT_ID_EXT_OFF));
+        break;
+    case PT_ROW_UI_FONT:
+        snprintf(buf, len, "%s", pt_str((PtStrId)(PT_ID_FONT_SMALL + (int)s->font_size)));
+        break;
+    case PT_ROW_TIMER_FONT:
+        snprintf(buf, len, "%s", pt_str((PtStrId)(PT_ID_FONT_SMALL + (int)s->timer_font_size)));
         break;
     default:
         snprintf(buf, len, pt_str(PT_ID_ROW_ACTION_FMT),
@@ -133,34 +143,43 @@ void pt_row_value(int row, const Settings *s, char *buf, size_t len)
 
 int pt_menu2_count(int row)
 {
-    return row == 3 ? 4 : 7;
+    if (row == PT_ROW_EXT) return 2;
+    if (row == PT_ROW_UI_FONT || row == PT_ROW_TIMER_FONT) return 3;
+    if (row == PT_ROW_ACTION) return 4;
+    return 7;
 }
 
 PtStrId pt_menu2_label(int row, int k)
 {
-    if (row == 0) return k < PT_DUR_COUNT ? k_dur_ids[k] : PT_ID_CUSTOM;
-    if (row == 1) return k < PT_PRESET_COUNT ? k_presets[k].name : PT_ID_CUSTOM;
-    if (row == 2) return k < PT_OP_COUNT ? k_op_ids[k] : PT_ID_CUSTOM;
+    if (row == PT_ROW_TIME) return k < PT_DUR_COUNT ? k_dur_ids[k] : PT_ID_CUSTOM;
+    if (row == PT_ROW_COLOR) return k < PT_PRESET_COUNT ? k_presets[k].name : PT_ID_CUSTOM;
+    if (row == PT_ROW_OPACITY) return k < PT_OP_COUNT ? k_op_ids[k] : PT_ID_CUSTOM;
+    if (row == PT_ROW_EXT) return k == 0 ? PT_ID_EXT_ON : PT_ID_EXT_OFF;
+    if (row == PT_ROW_UI_FONT || row == PT_ROW_TIMER_FONT)
+        return (PtStrId)(PT_ID_FONT_SMALL + k);
     return k < PT_ACT_COUNT ? k_act_ids[k] : PT_ID_SOUND_PROMPT;
 }
 
 bool pt_menu2_selected(int row, int k, const Settings *s)
 {
-    if (row == 0) return k < PT_DUR_COUNT && k_durs[k] == s->duration_min;
-    if (row == 1) return k < PT_PRESET_COUNT && pt_preset_index(s) == k;
-    if (row == 2) return k < PT_OP_COUNT && k_ops[k] == s->opacity;
+    if (row == PT_ROW_TIME) return k < PT_DUR_COUNT && k_durs[k] == s->duration_min;
+    if (row == PT_ROW_COLOR) return k < PT_PRESET_COUNT && pt_preset_index(s) == k;
+    if (row == PT_ROW_OPACITY) return k < PT_OP_COUNT && k_ops[k] == s->opacity;
+    if (row == PT_ROW_EXT) return s->show_ext == (k == 0);
+    if (row == PT_ROW_UI_FONT) return (int)s->font_size == k;
+    if (row == PT_ROW_TIMER_FONT) return (int)s->timer_font_size == k;
     return k < PT_ACT_COUNT && (int)s->end_action == k;
 }
 
 bool pt_menu2_has_child(int row, int k)
 {
-    return (row < 3 && k == 6) || (row == 3 && k == 3);
+    return (row < PT_ROW_EXT && k == 6) || (row == PT_ROW_ACTION && k == 3);
 }
 
 int pt_menu2_value(int row, int k)
 {
-    if (row == 0 && k < PT_DUR_COUNT) return k_durs[k];
-    if (row == 2 && k < PT_OP_COUNT) return k_ops[k];
+    if (row == PT_ROW_TIME && k < PT_DUR_COUNT) return k_durs[k];
+    if (row == PT_ROW_OPACITY && k < PT_OP_COUNT) return k_ops[k];
     return -1;
 }
 
@@ -200,18 +219,21 @@ bool ui_parse_custom_int(const char *s, int min, int max, int *out)
 void ui_apply_menu2(Settings *s, int row, int k)
 {
     int val = pt_menu2_value(row, k);
-    if (row == 0) s->duration_min = val;
-    else if (row == 1) {
+    if (row == PT_ROW_TIME) s->duration_min = val;
+    else if (row == PT_ROW_COLOR) {
         s->transparent_bg = true;
         memcpy(s->fg, pt_presets()[k].fg, 3);
-    } else if (row == 2) s->opacity = val;
+    } else if (row == PT_ROW_OPACITY) s->opacity = val;
+    else if (row == PT_ROW_EXT) s->show_ext = (k == 0);
+    else if (row == PT_ROW_UI_FONT) s->font_size = (FontSize)k;
+    else if (row == PT_ROW_TIMER_FONT) s->timer_font_size = (FontSize)k;
     else s->end_action = (EndAction)k;
 }
 
 void ui_apply_menu3(Settings *s, int row, int third_kind, int k, int value)
 {
     if (third_kind == 0) {
-        if (row == 0) s->duration_min = value;
+        if (row == PT_ROW_TIME) s->duration_min = value;
         else s->opacity = value;
     } else if (third_kind == 1) {
         if (k == 0) s->transparent_bg = true;
@@ -230,6 +252,49 @@ void ui_set_bg(Settings *s, const unsigned char rgb[3])
 void ui_set_fg(Settings *s, const unsigned char rgb[3])
 {
     memcpy(s->fg, rgb, 3);
+}
+
+double ui_font_scale(const Settings *s)
+{
+    if (s->font_size == FONT_SMALL) return 1.0;
+    if (s->font_size == FONT_LARGE) return 2.0;
+    return 1.5;
+}
+
+double ui_timer_font_scale(const Settings *s)
+{
+    if (s->timer_font_size == FONT_SMALL) return 0.8;
+    if (s->timer_font_size == FONT_LARGE) return 1.2;
+    return 1.0;
+}
+
+void ui_apply_profile(Settings *s, int profile)
+{
+    settings_defaults(s);
+    if (profile == 1) {
+        s->show_ext = false;
+        s->sound_on = false;
+        s->end_action = END_NEGATIVE;
+    } else if (profile == 2) {
+        s->show_ext = true;
+        s->sound_on = true;
+        s->end_action = END_EXIT_SHOW;
+    }
+}
+
+int ui_profile_index(const Settings *s)
+{
+    for (int i = 0; i < PT_PROFILE_COUNT; i++) {
+        Settings p;
+        ui_apply_profile(&p, i);
+        if (p.duration_min == s->duration_min &&
+            memcmp(p.bg, s->bg, 3) == 0 && memcmp(p.fg, s->fg, 3) == 0 &&
+            p.transparent_bg == s->transparent_bg && p.opacity == s->opacity &&
+            p.end_action == s->end_action && p.sound_on == s->sound_on &&
+            p.show_ext == s->show_ext && p.font_size == s->font_size &&
+            p.timer_font_size == s->timer_font_size) return i;
+    }
+    return -1;
 }
 
 /* ---------- 两端共享的布局度量 ---------- */
@@ -272,43 +337,72 @@ void ui_layout(UiLayout *m, const Settings *s, int open_row, int third_kind,
         double w = ui_btn_width(m, ops, line, false, false);
         if (w > need) need = w;
     }
-    double w1 = ui_btn_width(m, ops, pt_str(PT_ID_BTN_DEFAULT), false, false);
-    double w2 = ui_btn_width(m, ops, pt_str(PT_ID_BTN_OK), false, false);
-    double w3 = ui_btn_width(m, ops, pt_str(PT_ID_BTN_EXIT), false, false);
-    double bottom = w1 + w2 + w3 + 2 * m->gap;
+    double wp[PT_PROFILE_COUNT];
+    double preset_total = 0;
+    for (int i = 0; i < PT_PROFILE_COUNT; i++) {
+        wp[i] = ui_btn_width(m, ops,
+                             pt_str((PtStrId)(PT_ID_BTN_PROFILE_GENTLE + i)),
+                             false, false);
+        preset_total += wp[i];
+    }
+    preset_total += (PT_PROFILE_COUNT - 1) * m->gap;
+    if (preset_total > need) need = preset_total;
+    double w_ok = ui_btn_width(m, ops, pt_str(PT_ID_BTN_OK), false, false);
+    double w_exit = ui_btn_width(m, ops, pt_str(PT_ID_BTN_EXIT), false, false);
+    double w_about = ui_btn_width(m, ops, pt_str(PT_ID_BTN_ABOUT), false, false);
+    double bottom = w_ok + w_exit + w_about + 2 * m->gap;
     if (bottom > need) need = bottom;
-    double wa = ui_btn_width(m, ops, pt_str(PT_ID_BTN_ABOUT), false, false);
     double wz = ui_btn_width(m, ops, pt_str(PT_ID_BTN_ZH), false, false);
     double we = ui_btn_width(m, ops, pt_str(PT_ID_BTN_EN), false, false);
-    double foot = wa + wz + we + 2 * m->gap;
-    if (foot > need) need = foot;
+    double wr = ui_btn_width(m, ops, pt_str(PT_ID_BTN_README), false, false);
+    double lang = wz + we + wr + 2 * m->gap;
+    if (lang > need) need = lang;
     double cap_min = 80 + ops->title_extra + 2 * m->pad;
     if (cap_min > need) need = cap_min;
     m->main_w = need + 2 * m->pad;
 
     double y = m->pad;
+    double lang_x = (m->main_w - lang) / 2;
+    m->b_zh = ui_box(lang_x, y, wz, m->item_h);
+    m->b_en = ui_box(lang_x + wz + m->gap, y, we, m->item_h);
+    m->b_readme = ui_box(lang_x + wz + we + 2 * m->gap, y, wr, m->item_h);
+    y += m->item_h + m->gap;
+
     for (int i = 0; i < PT_ROW_COUNT; i++) {
         m->rows[i] = ui_box(m->pad, y, m->main_w - 2 * m->pad, m->row_h);
         y += m->row_h + m->gap;
     }
-    double avail = m->main_w - 2 * m->pad - 2 * m->gap;
-    double total = w1 + w2 + w3;
+
+    double avail = m->main_w - 2 * m->pad - (PT_PROFILE_COUNT - 1) * m->gap;
+    double total = wp[0] + wp[1] + wp[2];
     if (total > avail) {
-        w1 = w1 * avail / total;
-        w2 = w2 * avail / total;
-        w3 = avail - w1 - w2;
+        for (int i = 0; i < PT_PROFILE_COUNT; i++) wp[i] = wp[i] * avail / total;
+        wp[PT_PROFILE_COUNT - 1] = avail - wp[0] - wp[1];
+    } else {
+        double extra = (avail - total) / PT_PROFILE_COUNT;
+        for (int i = 0; i < PT_PROFILE_COUNT; i++) wp[i] += extra;
+        wp[PT_PROFILE_COUNT - 1] = avail - wp[0] - wp[1];
+    }
+    double px = m->pad;
+    for (int i = 0; i < PT_PROFILE_COUNT; i++) {
+        m->b_preset[i] = ui_box(px, y, wp[i], m->item_h);
+        px += wp[i] + m->gap;
+    }
+    y += m->item_h + m->gap;
+
+    avail = m->main_w - 2 * m->pad - 2 * m->gap;
+    total = w_ok + w_exit + w_about;
+    if (total > avail) {
+        w_ok = w_ok * avail / total;
+        w_exit = w_exit * avail / total;
+        w_about = avail - w_ok - w_exit;
     } else {
         double extra = (avail - total) / 3;
-        w1 += extra; w2 += extra; w3 = avail - w1 - w2;
+        w_ok += extra; w_exit += extra; w_about = avail - w_ok - w_exit;
     }
-    m->b_default = ui_box(m->pad, y, w1, m->item_h);
-    m->b_ok = ui_box(m->pad + w1 + m->gap, y, w2, m->item_h);
-    m->b_cancel = ui_box(m->b_ok.x + w2 + m->gap, y, w3, m->item_h);
-    y += m->item_h + m->gap;
-    double foot_x = (m->main_w - foot) / 2;
-    m->b_zh = ui_box(foot_x, y, wz, m->item_h);
-    m->b_en = ui_box(foot_x + wz + m->gap, y, we, m->item_h);
-    m->b_about = ui_box(m->b_en.x + we + m->gap, y, wa, m->item_h);
+    m->b_ok = ui_box(m->pad, y, w_ok, m->item_h);
+    m->b_cancel = ui_box(m->b_ok.x + w_ok + m->gap, y, w_exit, m->item_h);
+    m->b_about = ui_box(m->b_cancel.x + w_exit + m->gap, y, w_about, m->item_h);
     m->main_h = y + m->item_h + m->pad;
 
     int n2 = open_row >= 0 ? pt_menu2_count(open_row) : 0;
@@ -319,11 +413,11 @@ void ui_layout(UiLayout *m, const Settings *s, int open_row, int third_kind,
             snprintf(line, sizeof(line), "%s%s",
                      pt_str(pt_menu2_label(open_row, k)), child ? " ▸" : "");
             double w = ui_btn_width(m, ops, line,
-                open_row == 1 && k < PT_PRESET_COUNT, child);
+                open_row == PT_ROW_COLOR && k < PT_PRESET_COUNT, child);
             if (w > m2w) m2w = w;
         }
         m->menu2_h = 2 * m->pad + n2 * m->item_h + (n2 - 1) * m->gap
-                     + (open_row == 3 ? m->gap + 2 : 0);
+                     + (open_row == PT_ROW_ACTION ? m->gap + 2 : 0);
     } else m->menu2_h = 0;
     m->menu2_w = m2w + 2 * m->pad;
     for (int k = 0; k < n2; k++) {

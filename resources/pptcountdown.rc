@@ -18,12 +18,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", PPTCOUNTDOWN_APP_NAME
-            VALUE "FileDescription", "PPT倒计时"
+            VALUE "FileDescription", PPTCOUNTDOWN_APP_NAME_ZH_WIDE
             VALUE "FileVersion", PPTCOUNTDOWN_VERSION_STRING
             VALUE "InternalName", PPTCOUNTDOWN_APP_NAME
-            VALUE "LegalCopyright", "Copyright (c) 2026 新手村"
+            VALUE "LegalCopyright", PPTCOUNTDOWN_COPYRIGHT_WIDE
             VALUE "OriginalFilename", PPTCOUNTDOWN_APP_EXE
-            VALUE "ProductName", "PPT倒计时"
+            VALUE "ProductName", PPTCOUNTDOWN_APP_NAME_ZH_WIDE
             VALUE "ProductVersion", PPTCOUNTDOWN_VERSION_STRING
         END
     END

@@ -15,14 +15,29 @@ if [ -z "$APP_NAME" ]; then
   exit 1
 fi
 
+read_macro() {
+  grep "^#define $1 " src/version.h | sed -e 's/^#define [^ ]* //' -e 's/^"//' -e 's/"$//'
+}
+APP_NAME_ZH=$(read_macro PPTCOUNTDOWN_APP_NAME_ZH)
+COPYRIGHT=$(read_macro PPTCOUNTDOWN_COPYRIGHT)
+APP_DESC=$(read_macro PPTCOUNTDOWN_APP_DESC)
+if [ -z "$APP_NAME_ZH" ] || [ -z "$COPYRIGHT" ] || [ -z "$APP_DESC" ]; then
+  echo "error: cannot read metadata from src/version.h" >&2
+  exit 1
+fi
+
 DIST=${PT_OUT:-${TMPDIR:-/tmp}/pptcountdown-build}
 APP="$DIST/$APP_NAME.app"
 BIN="$APP/Contents/MacOS/$APP_NAME"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-sed -e "s/@VERSION@/$VERSION/g" -e "s/@APP_NAME@/$APP_NAME/g" \
-  resources/Info.plist.in > "$APP/Contents/Info.plist"
+sed -e "s|@VERSION@|$VERSION|g" \
+    -e "s|@APP_NAME@|$APP_NAME|g" \
+    -e "s|@APP_NAME_ZH@|$APP_NAME_ZH|g" \
+    -e "s|@COPYRIGHT@|$COPYRIGHT|g" \
+    -e "s|@APP_DESC@|$APP_DESC|g" \
+    resources/Info.plist.in > "$APP/Contents/Info.plist"
 
 CFLAGS="-O2 -Os -fobjc-arc -mmacosx-version-min=12.0 -arch x86_64 -arch arm64 -fdebug-prefix-map=$ROOT=."
 clang $CFLAGS -framework Cocoa -framework Carbon \

@@ -26,8 +26,11 @@ void settings_defaults(Settings *s)
     s->fg[0] = 0; s->fg[1] = 255; s->fg[2] = 0;
     s->transparent_bg = true;
     s->opacity = 100;
-    s->end_action = END_NEGATIVE;
-    s->sound_on = true;
+    s->end_action = END_BLINK;
+    s->sound_on = false;
+    s->show_ext = true;
+    s->font_size = FONT_MEDIUM;
+    s->timer_font_size = FONT_MEDIUM;
 }
 
 void core_init(TimerCore *tc, const Settings *s)
@@ -195,9 +198,13 @@ void core_format(const TimerCore *tc, char *buf, size_t len)
     }
 }
 
+#define PT_BEEP_COUNT      3
+#define PT_BEEP_INTERVAL_MS 1000
+
 void beepseq_start(BeepSeq *b, bool sound_on)
 {
     if (!sound_on) { beepseq_clear(b); return; }
+    /* 到点响 3 声「叮～」，间隔 1 秒，替代原来的 3 组 × 3 声短促蜂鸣 */
     b->start_ms = core_now_ms();
     b->fired = 0;
 }
@@ -205,17 +212,15 @@ void beepseq_start(BeepSeq *b, bool sound_on)
 void beepseq_clear(BeepSeq *b)
 {
     b->start_ms = 0;
-    b->fired = 9;
+    b->fired = PT_BEEP_COUNT;
 }
 
 void beepseq_poll(BeepSeq *b)
 {
-    if (b->fired >= 9) return;
+    if (b->fired >= PT_BEEP_COUNT) return;
     int64_t elapsed = core_now_ms() - b->start_ms;
-    while (b->fired < 9) {
-        int group = b->fired / 3;
-        int within = b->fired % 3;
-        int64_t offset = (int64_t)group * 1000 + (int64_t)within * 200;
+    while (b->fired < PT_BEEP_COUNT) {
+        int64_t offset = (int64_t)b->fired * PT_BEEP_INTERVAL_MS;
         if (elapsed < offset) break;
         if (g_ops.beep) g_ops.beep();
         b->fired++;
@@ -269,12 +274,18 @@ void core_serialize_settings(const Settings *s, char *buf, size_t len)
              "transparent=%d\n"
              "opacity=%d\n"
              "action=%d\n"
-             "sound=%d\n",
+             "sound=%d\n"
+             "ext=%d\n"
+             "font=%d\n"
+             "tfont=%d\n",
              s->duration_min,
              s->bg[0], s->bg[1], s->bg[2],
              s->fg[0], s->fg[1], s->fg[2],
              s->transparent_bg ? 1 : 0,
              s->opacity,
              (int)s->end_action,
-             s->sound_on ? 1 : 0);
+             s->sound_on ? 1 : 0,
+             s->show_ext ? 1 : 0,
+             (int)s->font_size,
+             (int)s->timer_font_size);
 }

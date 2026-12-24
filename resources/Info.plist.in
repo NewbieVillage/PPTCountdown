@@ -5,7 +5,7 @@
     <key>CFBundleName</key>
     <string>@APP_NAME@</string>
     <key>CFBundleDisplayName</key>
-    <string>PPT倒计时</string>
+    <string>@APP_NAME_ZH@</string>
     <key>CFBundleIdentifier</key>
     <string>local.pptcountdown</string>
     <key>CFBundleExecutable</key>
@@ -17,12 +17,12 @@
     <key>CFBundleShortVersionString</key>
     <string>@VERSION@</string>
     <key>CFBundleGetInfoString</key>
-    <string>PPT倒计时 @VERSION@, 版权所有 © 2026 新手村</string>
+    <string>@APP_NAME_ZH@ @VERSION@, @COPYRIGHT@</string>
     <key>NSHumanReadableCopyright</key>
-    <string>版权所有 © 2026 新手村</string>
+    <string>@COPYRIGHT@</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>PPT倒计时需要读取 Microsoft PowerPoint 的放映状态并在到点时结束放映。</string>
+    <string>@APP_DESC@</string>
 </dict>
 </plist>

@@ -1,17 +1,20 @@
 #ifndef PPTCOUNTDOWN_STRINGS_H
 #define PPTCOUNTDOWN_STRINGS_H
 
+#include "version.h"
+
 /*
  * 平台无关的用户可见文案与选项表，运行时可切换 zh-CN / EN。
  * 所有字符串为 UTF-8 char *；Windows 通过 pt_wstr() 转为宽字符串，
  * macOS 通过 pt_nsstr() 转为 NSString。格式串统一使用 %s / %d。
  */
 #define PT_STRING_LIST(X) \
-    X(APP_NAME,           "PPT倒计时", "PPT Countdown") \
-    X(APP_TITLE_FMT,      "PPT倒计时 %s", "PPT Countdown %s") \
-    X(ABOUT_TITLE,        "关于 PPT倒计时", "About PPT Countdown") \
-    X(ABOUT_BODY_FMT,     "PPT倒计时\n版本：%s\n%s", "PPT Countdown\nVersion: %s\n%s") \
-    X(COPYRIGHT,          "版权所有 © 2026 新手村", "Copyright © 2026 NewbieVillage") \
+    X(APP_NAME,           PPTCOUNTDOWN_APP_NAME_ZH, "PPT Countdown") \
+    X(APP_TITLE_FMT,      PPTCOUNTDOWN_APP_NAME_ZH " %s", "PPT Countdown %s") \
+    X(ABOUT_TITLE,        "关于 " PPTCOUNTDOWN_APP_NAME_ZH, "About PPT Countdown") \
+    X(ABOUT_BODY_FMT,     PPTCOUNTDOWN_APP_NAME_ZH "\n版本：%s\n%s", "PPT Countdown\nVersion: %s\n%s") \
+    X(GITHUB_LABEL,       "GitHub：", "GitHub: ") \
+    X(COPYRIGHT,          PPTCOUNTDOWN_COPYRIGHT, "Copyright © 2026 NewbieVillage") \
     X(OK_ALERT,           "好的", "OK") \
     X(MENU_SETTINGS,      "设置", "Settings") \
     X(MENU_RESET,         "重新开始", "Restart") \
@@ -21,6 +24,14 @@
     X(ROW_COLOR,          "配色", "Colors") \
     X(ROW_OPACITY,        "透明度", "Opacity") \
     X(ROW_ACTION,         "到点动作", "End Action") \
+    X(ROW_EXT,            "扩展屏显示", "Extended Display") \
+    X(EXT_ON,             "开", "On") \
+    X(EXT_OFF,            "关", "Off") \
+    X(ROW_FONT,           "设置窗口字号", "Settings Font Size") \
+    X(ROW_TIMER_FONT,     "计时字号", "Timer Font Size") \
+    X(FONT_SMALL,         "小", "Small") \
+    X(FONT_MEDIUM,        "中", "Medium") \
+    X(FONT_LARGE,         "大", "Large") \
     X(ROW_TIME_FMT,       "%d 分钟（1–240）", "%d min (1–240)") \
     X(ROW_OPACITY_FMT,    "%d（0–100）", "%d (0–100)") \
     X(DURATION_FMT,       "%d 分钟", "%d min") \
@@ -38,12 +49,15 @@
     X(PICK_FG,            "文字色…", "Text color…") \
     X(DONE,               "完成", "Done") \
     X(CONFIRM_NUM,        "确定", "OK") \
-    X(BTN_DEFAULT,        "默认设置", "Defaults") \
+    X(BTN_PROFILE_GENTLE, "温和", "Gentle") \
+    X(BTN_PROFILE_SELF,   "自用", "Self") \
+    X(BTN_PROFILE_STRICT, "强制", "Strict") \
     X(BTN_ABOUT,          "关于", "About") \
     X(BTN_OK,             "设置确认", "Confirm") \
     X(BTN_EXIT,           "退出", "Exit") \
     X(BTN_ZH,             "中文", "中文") \
     X(BTN_EN,             "EN", "EN") \
+    X(BTN_README,         "使用说明", "Readme") \
     X(DUR_3,  "3 分钟",  "3 min") \
     X(DUR_5,  "5 分钟",  "5 min") \
     X(DUR_10, "10 分钟", "10 min") \
