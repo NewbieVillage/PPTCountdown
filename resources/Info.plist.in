@@ -10,6 +10,8 @@
     <string>local.pptcountdown</string>
     <key>CFBundleExecutable</key>
     <string>@APP_NAME@</string>
+    <key>CFBundleIconFile</key>
+    <string>PPTCountdown</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>

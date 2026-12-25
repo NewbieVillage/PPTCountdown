@@ -3,6 +3,7 @@
 #include "version.h"
 
 1 RT_MANIFEST "resources/pptcountdown.manifest"
+1 ICON "resources/pptcountdown.ico"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION PPTCOUNTDOWN_VERSION_COMMA

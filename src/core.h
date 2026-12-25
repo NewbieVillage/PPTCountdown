@@ -38,6 +38,7 @@ typedef struct {
     bool show_ext;
     FontSize font_size;
     FontSize timer_font_size;
+    bool save_config;
 } Settings;
 
 typedef struct {
@@ -82,6 +83,8 @@ typedef struct {
     void (*exit_slideshow)(void);
     void (*temp_write)(const Settings *s);
     void (*temp_remove)(void);
+    /* 可选：平台自行播放整段到点提示音（如独立线程同步播放，避免被跨进程调用阻塞或打断） */
+    void (*beep_seq)(int count, int interval_ms);
 } CorePlatform;
 
 void core_set_platform(const CorePlatform *ops);
@@ -104,7 +107,10 @@ void beepseq_poll(BeepSeq *b);
 bool core_poll(TimerCore *tc, CoreDisplaySig *sig, bool *changed);
 bool core_sig_first(const TimerCore *tc);
 
-/* 临时文件文本内容序列化（key=value 格式） */
+/* key=value 格式的设置序列化与解析（临时文件 / 可选配置文件共用） */
 void core_serialize_settings(const Settings *s, char *buf, size_t len);
+bool core_parse_settings(const char *text, Settings *s,
+                         char *lang_out, size_t lang_len,
+                         char *langdir_out, size_t langdir_len);
 
 #endif

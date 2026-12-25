@@ -53,11 +53,16 @@
     X(BTN_PROFILE_SELF,   "自用", "Self") \
     X(BTN_PROFILE_STRICT, "强制", "Strict") \
     X(BTN_ABOUT,          "关于", "About") \
-    X(BTN_OK,             "设置确认", "Confirm") \
+    X(BTN_OK,             "确认", "Confirm") \
+    X(BTN_SAVE,           "保存", "Save") \
     X(BTN_EXIT,           "退出", "Exit") \
     X(BTN_ZH,             "中文", "中文") \
     X(BTN_EN,             "EN", "EN") \
-    X(BTN_README,         "使用说明", "Readme") \
+    X(BTN_README,         "说明", "Readme") \
+    X(BTN_OTHER,          "其他", "Other") \
+    X(LANG_NONE,          "暂无语言文件", "No language files") \
+    X(LANG_CHOOSE_DIR,    "选择语言目录", "Choose Language Folder") \
+    X(LANG_DOWNLOAD,      "下载所需语言", "Download Languages") \
     X(DUR_3,  "3 分钟",  "3 min") \
     X(DUR_5,  "5 分钟",  "5 min") \
     X(DUR_10, "10 分钟", "10 min") \
@@ -111,6 +116,11 @@ typedef enum {
     PT_STR_COUNT
 } PtStrId;
 
-typedef enum { PT_LANG_ZH = 0, PT_LANG_EN = 1 } PtLang;
+typedef enum {
+    PT_LANG_ZH = 0,
+    PT_LANG_EN = 1,
+    PT_LANG_EXT = 2,
+    PT_LANG_COUNT = 3
+} PtLang;
 
 #endif

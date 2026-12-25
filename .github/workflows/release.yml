@@ -26,6 +26,9 @@ jobs:
             exit 1
           fi
 
+      - name: Validate language files
+        run: python3 scripts/check_langs.py
+
       - name: Ensure release exists
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
@@ -34,6 +37,17 @@ jobs:
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
             gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
+
+      - name: Package and upload languages
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep '^#define PPTCOUNTDOWN_VERSION_STRING' src/version.h | cut -d '"' -f2)
+          ZIP="PPTCountdown_lang_${VERSION}.zip"
+          zip -q "$ZIP" lang/*.lang
+          gh release upload "$GITHUB_REF_NAME" "$ZIP" --clobber
 
   build-win:
     name: Build Windows

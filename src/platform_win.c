@@ -13,12 +13,16 @@
 #include <windows.h>
 #include <objbase.h>
 #include <commdlg.h>
+#include <fcntl.h>
+#include <io.h>
 #include <mmsystem.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <wchar.h>
 #include <wctype.h>
 
@@ -60,6 +64,10 @@ static IDispatch *g_ppt_app;
 static IDispatch *g_wps_app;
 static HWND g_slideshow_hwnd;
 static BOOL g_blink_active = FALSE;
+static HDC g_memdc;
+static HBITMAP g_membmp;
+static HGDIOBJ g_memold;
+static int g_mem_w, g_mem_h;
 static int64_t g_comCheckMs = 0;
 static BOOL g_comSlideshow = FALSE;
 
@@ -76,7 +84,18 @@ static HWND g_menu3_hwnd;
 static HWND g_num_edit;
 static HFONT g_edit_font;
 
+static wchar_t g_app_dir[MAX_PATH];
+static wchar_t g_ini_path[MAX_PATH];
+static wchar_t g_lang_dir[MAX_PATH];
+static wchar_t g_custom_lang_dir[MAX_PATH];
+static wchar_t g_lang_paths[PT_EXT_LANG_MAX_FILES][MAX_PATH];
+static char g_lang_stems[PT_EXT_LANG_MAX_FILES][64];
+static char g_lang_labels[PT_EXT_LANG_MAX_FILES][128];
+static const char *g_lang_ptrs[PT_EXT_LANG_MAX_FILES];
+static int g_lang_count;
+
 static void win_cleanup(void);
+static void overlay_memdc_free(void);
 static void show_about(HWND parent);
 static BOOL show_settings(void);
 
@@ -105,8 +124,13 @@ static void win_temp_write(const Settings *s)
     wchar_t path[MAX_PATH];
     temp_path(path, MAX_PATH);
     if (path[0] == 0) return;
-    FILE *f = _wfopen(path, L"w");
-    if (!f) return;
+    /* 先解链（不跟随符号链接），再 O_EXCL 独占创建，避免共享 TEMP 下的符号链接攻击 */
+    _wremove(path);
+    int fd = _wsopen(path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                     _S_IREAD | _S_IWRITE);
+    if (fd < 0) return;
+    FILE *f = _fdopen(fd, "wb");
+    if (!f) { _close(fd); return; }
     char buf[256];
     core_serialize_settings(s, buf, sizeof(buf));
     fputs(buf, f);
@@ -411,6 +435,50 @@ static void win_beep(void)
         MessageBeep(MB_ICONASTERISK);
 }
 
+/* 到点提示音在独立线程同步播放：不受 WPS 跨进程 COM 调用阻塞主线程影响，
+ * 且每一声完整播完再播下一声，避免 SND_ASYNC 重入时后一声打断前一声。 */
+static volatile LONG g_beep_gen;
+
+typedef struct {
+    int count;
+    int interval_ms;
+    LONG gen;
+} BeepSeqArgs;
+
+static DWORD WINAPI win_beep_seq_thread(LPVOID param)
+{
+    BeepSeqArgs *a = (BeepSeqArgs *)param;
+    int64_t start_ms = win_now_ms();
+    for (int i = 0; i < a->count; i++) {
+        if (InterlockedCompareExchange(&g_beep_gen, 0, 0) != a->gen) break;
+        /* 按起始时刻排拍，间隔保持 interval_ms；仅在上一声播完仍未到下一拍时等待，
+         * 避免「声音时长 + 间隔」叠加导致 PowerPoint 下拍点变慢，同时保证不重叠打断 */
+        if (i > 0) {
+            int64_t wait = start_ms + (int64_t)i * a->interval_ms - win_now_ms();
+            if (wait > 0) Sleep((DWORD)wait);
+        }
+        if (InterlockedCompareExchange(&g_beep_gen, 0, 0) != a->gen) break;
+        if (!PlaySoundW(L"SystemNotification", NULL, SND_ALIAS | SND_SYNC))
+            MessageBeep(MB_ICONASTERISK);
+    }
+    free(a);
+    return 0;
+}
+
+static void win_beep_seq(int count, int interval_ms)
+{
+    LONG gen = InterlockedIncrement(&g_beep_gen);
+    if (count <= 0 || interval_ms < 0) return;
+    BeepSeqArgs *a = (BeepSeqArgs *)malloc(sizeof(*a));
+    if (!a) return;
+    a->count = count;
+    a->interval_ms = interval_ms;
+    a->gen = gen;
+    HANDLE h = CreateThread(NULL, 0, win_beep_seq_thread, a, 0, NULL);
+    if (!h) { free(a); return; }
+    CloseHandle(h);
+}
+
 static void send_slideshow_escape(void)
 {
     UINT scan = (UINT)MapVirtualKeyW(VK_ESCAPE, MAPVK_VK_TO_VSC);
@@ -475,12 +543,24 @@ static int ui_font_px_value(void)
     return ui_font_px_for(&g_draft);
 }
 
+static const wchar_t *ui_font_face(void)
+{
+    if (pt_lang() == PT_LANG_ZH) return L"Microsoft YaHei";
+    if (pt_lang() == PT_LANG_EXT) {
+        const char *name = ui_ext_lang_name();
+        if (name && (strcmp(name, "zh-TW") == 0 || strcmp(name, "ja") == 0 ||
+                     strcmp(name, "ko") == 0)) return L"Microsoft YaHei";
+    }
+    /* 其余语言（含英文、拉丁与阿拉伯/希伯来系）使用系统现代 UI 字体 */
+    return L"Segoe UI";
+}
+
 static HFONT ui_font_for(const Settings *s)
 {
     return CreateFontW(-ui_font_px_for(s), 0, 0, 0, FW_NORMAL, 0, 0, 0,
                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                        CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                       DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei");
+                       DEFAULT_PITCH | FF_SWISS, ui_font_face());
 }
 
 static HFONT ui_font(void)
@@ -520,7 +600,8 @@ static double win_text_width(const char *utf8)
 
 static CorePlatform g_core_ops = {
     win_now_ms, win_foreground, win_slideshow_active, win_presenter_exists,
-    win_beep, win_exit_slideshow, win_temp_write, win_temp_remove
+    win_beep, win_exit_slideshow, win_temp_write, win_temp_remove,
+    win_beep_seq
 };
 
 static UiMetricsOps g_ui_ops = { 0, 0, win_text_width };
@@ -529,7 +610,8 @@ static void refresh_layout(void)
 {
     g_ui_ops.font_size = ui_font_px_value();
     g_ui_ops.title_extra = GetSystemMetrics(SM_CXSIZE);
-    ui_layout(&g_ui, &g_draft, g_openRow, g_thirdKind, &g_ui_ops);
+    ui_layout(&g_ui, &g_draft, g_openRow, g_thirdKind,
+              g_lang_count, g_lang_ptrs, &g_ui_ops);
 }
 
 /* ---------- 悬浮窗 ---------- */
@@ -597,6 +679,8 @@ static void snap_top(void)
 
 static RECT g_about_link_rc;
 static BOOL g_about_done;
+static HFONT g_about_font;
+static int g_about_line_h;
 
 static int about_lines(wchar_t lines[4][160])
 {
@@ -622,7 +706,8 @@ static int about_lines(wchar_t lines[4][160])
 
 static LRESULT CALLBACK about_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    enum { PAD = 20, LINE_H = 24 };
+    enum { PAD = 20, ICON = 48, TEXT_X = 88 };
+    int line_h = g_about_line_h;
     switch (msg) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -630,14 +715,16 @@ static LRESULT CALLBACK about_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         RECT cr;
         GetClientRect(hwnd, &cr);
         FillRect(dc, &cr, (HBRUSH)(COLOR_BTNFACE + 1));
+        HICON icon = LoadIconW(g_hinst, MAKEINTRESOURCEW(1));
+        if (icon) DrawIconEx(dc, PAD, (cr.bottom - ICON) / 2, icon,
+                             ICON, ICON, 0, NULL, DI_NORMAL);
         wchar_t lines[4][160];
         int n = about_lines(lines);
-        HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-        HFONT old = (HFONT)SelectObject(dc, font);
+        HFONT old = (HFONT)SelectObject(dc, g_about_font);
         COLORREF text_color = GetSysColor(COLOR_BTNTEXT);
         COLORREF prev = SetTextColor(dc, text_color);
         for (int i = 0; i < n; i++) {
-            RECT tr = { PAD, PAD + i * LINE_H, cr.right - PAD, PAD + (i + 1) * LINE_H };
+            RECT tr = { TEXT_X, PAD + i * line_h, cr.right - PAD, PAD + (i + 1) * line_h };
             if (i == n - 1) {
                 SIZE sz;
                 GetTextExtentPoint32W(dc, lines[i], (int)wcslen(lines[i]), &sz);
@@ -662,8 +749,10 @@ static LRESULT CALLBACK about_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN: {
         POINT pt = { (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
         if (PtInRect(&g_about_link_rc, pt)) {
-            ShellExecuteW(NULL, L"open", PPTCOUNTDOWN_GITHUB_README_URL_WIDE,
-                          NULL, NULL, SW_SHOWNORMAL);
+            const wchar_t *url = pt_lang() == PT_LANG_ZH
+                                 ? PPTCOUNTDOWN_GITHUB_README_URL_WIDE
+                                 : PPTCOUNTDOWN_GITHUB_EN_README_URL_WIDE;
+            ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
         }
         return 0;
     }
@@ -692,16 +781,26 @@ static void show_about(HWND parent)
         if (!RegisterClassW(&wc)) return;
         registered = TRUE;
     }
+    Settings small = g_settings;
+    small.font_size = FONT_SMALL;
+    int px = ui_font_px_for(&small);
+    g_about_font = CreateFontW(-px, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                               CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                               DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei");
+    g_about_line_h = (int)(px * 1.4 + 0.5);
+    if (g_about_line_h < 24) g_about_line_h = 24;
     wchar_t lines[4][160];
     int n = about_lines(lines);
     HDC dc = GetDC(NULL);
-    HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    HFONT old = (HFONT)SelectObject(dc, font);
-    int w = 260, h = 40 + n * 24;
+    HFONT old = (HFONT)SelectObject(dc, g_about_font);
+    enum { PAD = 20, ICON = 48, TEXT_X = 88 };
+    int w = 320, h = 2 * PAD + n * g_about_line_h;
+    if (h < ICON + 2 * PAD) h = ICON + 2 * PAD;
     for (int i = 0; i < n; i++) {
         SIZE sz;
         GetTextExtentPoint32W(dc, lines[i], (int)wcslen(lines[i]), &sz);
-        if (sz.cx + 40 > w) w = sz.cx + 40;
+        if (sz.cx + TEXT_X + PAD > w) w = sz.cx + TEXT_X + PAD;
     }
     SelectObject(dc, old);
     ReleaseDC(NULL, dc);
@@ -728,6 +827,8 @@ static void show_about(HWND parent)
     }
     EnableWindow(parent, TRUE);
     DestroyWindow(hw);
+    DeleteObject(g_about_font);
+    g_about_font = NULL;
 }
 
 static BOOL CALLBACK monitor_enum(HMONITOR mon, HDC hdc, LPRECT rect, LPARAM data)
@@ -778,6 +879,31 @@ static void rebuild_overlays(void)
     create_overlays();
 }
 
+/* 悬浮窗先在内存 DC 完整绘好，再一次性 BitBlt 提交到分层窗口，
+ * 避免「先清屏、再多次 DrawTextW」在低刷新率屏上露出中间帧而整块闪 */
+static HDC overlay_memdc(int w, int h)
+{
+    if (w <= 0 || h <= 0) return NULL;
+    if (!g_memdc || w != g_mem_w || h != g_mem_h) {
+        overlay_memdc_free();
+        HDC screen = GetDC(NULL);
+        g_memdc = CreateCompatibleDC(screen);
+        g_membmp = CreateCompatibleBitmap(screen, w, h);
+        ReleaseDC(NULL, screen);
+        if (!g_memdc || !g_membmp) {
+            if (g_memdc) DeleteDC(g_memdc);
+            if (g_membmp) DeleteObject(g_membmp);
+            g_memdc = NULL;
+            g_membmp = NULL;
+            return NULL;
+        }
+        g_memold = SelectObject(g_memdc, g_membmp);
+        g_mem_w = w;
+        g_mem_h = h;
+    }
+    return g_memdc;
+}
+
 static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -786,6 +912,10 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         HDC dc = BeginPaint(hwnd, &ps);
         RECT rc;
         GetClientRect(hwnd, &rc);
+        int ow = rc.right - rc.left;
+        int oh = rc.bottom - rc.top;
+        HDC mdc = overlay_memdc(ow, oh);
+        if (!mdc) { EndPaint(hwnd, &ps); return 0; }
         BOOL blink = g_blink_active;
         BOOL transparent = g_timer.settings.transparent_bg && !blink;
         COLORREF fg = blink ? RGB(255, 255, 255) : rgbref(g_timer.settings.fg);
@@ -801,45 +931,46 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                  CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
                                  FIXED_PITCH | FF_MODERN, L"Consolas");
-        HFONT old = (HFONT)SelectObject(dc, font);
+        HFONT old = (HFONT)SelectObject(mdc, font);
         SIZE sz;
-        GetTextExtentPoint32W(dc, wbuf, (int)wcslen(wbuf), &sz);
+        GetTextExtentPoint32W(mdc, wbuf, (int)wcslen(wbuf), &sz);
         int tx = (rc.left + rc.right - (int)sz.cx) / 2;
         if (tx < 2) tx = 2;
 
         if (blink) {
             HBRUSH key = CreateSolidBrush(OVERLAY_KEY);
-            FillRect(dc, &rc, key);
+            FillRect(mdc, &rc, key);
             DeleteObject(key);
             RECT banner = { tx - 8, rc.top, tx + (int)sz.cx + 8, rc.bottom };
             if (banner.left < rc.left) banner.left = rc.left;
             if (banner.right > rc.right) banner.right = rc.right;
             HBRUSH red = CreateSolidBrush(RGB(255, 0, 0));
-            FillRect(dc, &banner, red);
+            FillRect(mdc, &banner, red);
             DeleteObject(red);
         } else {
             HBRUSH brush = CreateSolidBrush(bg);
-            FillRect(dc, &rc, brush);
+            FillRect(mdc, &rc, brush);
             DeleteObject(brush);
         }
 
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, fg);
+        SetBkMode(mdc, TRANSPARENT);
+        SetTextColor(mdc, fg);
         if (transparent) {
             COLORREF outline = (GetRValue(fg) + GetGValue(fg) + GetBValue(fg)) > 380
                                ? RGB(0, 0, 0) : RGB(255, 255, 255);
-            SetTextColor(dc, outline);
+            SetTextColor(mdc, outline);
             for (int ox = -2; ox <= 2; ox++) {
                 for (int oy = -2; oy <= 2; oy++) {
                     if (ox * ox + oy * oy > 4) continue;
                     RECT tr = { rc.left + ox, rc.top + oy, rc.right + ox, rc.bottom + oy };
-                    DrawTextW(dc, wbuf, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    DrawTextW(mdc, wbuf, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
             }
-            SetTextColor(dc, fg);
+            SetTextColor(mdc, fg);
         }
-        DrawTextW(dc, wbuf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(dc, old);
+        DrawTextW(mdc, wbuf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        BitBlt(dc, 0, 0, ow, oh, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old);
         DeleteObject(font);
         EndPaint(hwnd, &ps);
         return 0;
@@ -939,6 +1070,136 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 }
 
+/* ---------- 可选配置与外置语言文件（配置在 exe 目录，语言另可指定目录） ---------- */
+
+static void win_app_paths(void)
+{
+    wchar_t exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) { g_app_dir[0] = 0; g_ini_path[0] = 0; g_lang_dir[0] = 0; return; }
+    wchar_t *slash = wcsrchr(exe, L'\\');
+    if (slash) *slash = 0; else exe[0] = 0;
+    wcscpy(g_app_dir, exe);
+    swprintf(g_ini_path, MAX_PATH, L"%s\\" PPTCOUNTDOWN_APP_NAME_WIDE L".ini", g_app_dir);
+    swprintf(g_lang_dir, MAX_PATH, L"%s\\lang", g_app_dir);
+}
+
+static void win_scan_dir(const wchar_t *dir)
+{
+    if (!dir || !*dir || g_lang_count >= PT_EXT_LANG_MAX_FILES) return;
+    wchar_t pattern[MAX_PATH];
+    swprintf(pattern, MAX_PATH, L"%s\\*.lang", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (g_lang_count >= PT_EXT_LANG_MAX_FILES) break;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        wchar_t *dot = wcsrchr(fd.cFileName, L'.');
+        if (!dot) continue;
+        *dot = 0;
+        if (!*fd.cFileName) continue;
+        char stem[64];
+        if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, stem, sizeof(stem), NULL, NULL) <= 0) continue;
+        int dup = 0;
+        for (int i = 0; i < g_lang_count; i++)
+            if (strcmp(g_lang_stems[i], stem) == 0) { dup = 1; break; }
+        if (dup) continue;
+        wchar_t full[MAX_PATH];
+        swprintf(full, MAX_PATH, L"%s\\%s.lang", dir, fd.cFileName);
+        char full_u8[MAX_PATH * 3];
+        if (WideCharToMultiByte(CP_UTF8, 0, full, -1, full_u8, sizeof(full_u8), NULL, NULL) <= 0) continue;
+        strcpy(g_lang_stems[g_lang_count], stem);
+        wcscpy(g_lang_paths[g_lang_count], full);
+        ui_lang_display_name(full_u8, stem, g_lang_labels[g_lang_count],
+                             sizeof(g_lang_labels[0]));
+        g_lang_ptrs[g_lang_count] = g_lang_labels[g_lang_count];
+        g_lang_count++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static void win_sort_langs(void)
+{
+    for (int i = 1; i < g_lang_count; i++) {
+        int pi = ui_lang_priority(g_lang_stems[i]);
+        int j = i - 1;
+        while (j >= 0 && ui_lang_priority(g_lang_stems[j]) > pi) j--;
+        if (j == i - 1) continue;
+        char stem[64], label[128];
+        wchar_t path[MAX_PATH];
+        strcpy(stem, g_lang_stems[i]); strcpy(label, g_lang_labels[i]);
+        wcscpy(path, g_lang_paths[i]);
+        for (int k = i; k > j + 1; k--) {
+            strcpy(g_lang_stems[k], g_lang_stems[k - 1]);
+            strcpy(g_lang_labels[k], g_lang_labels[k - 1]);
+            wcscpy(g_lang_paths[k], g_lang_paths[k - 1]);
+        }
+        strcpy(g_lang_stems[j + 1], stem);
+        strcpy(g_lang_labels[j + 1], label);
+        wcscpy(g_lang_paths[j + 1], path);
+    }
+    for (int i = 0; i < g_lang_count; i++) g_lang_ptrs[i] = g_lang_labels[i];
+}
+
+static void win_scan_langs(void)
+{
+    g_lang_count = 0;
+    win_scan_dir(g_lang_dir);
+    win_scan_dir(g_custom_lang_dir);
+    win_sort_langs();
+}
+
+static void win_load_config(void)
+{
+    if (!g_ini_path[0]) return;
+    FILE *f = _wfopen(g_ini_path, L"rb");
+    if (!f) return;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    Settings s;
+    char lang[64], langdir[1024];
+    if (!core_parse_settings(buf, &s, lang, sizeof(lang),
+                             langdir, sizeof(langdir))) return;
+    g_settings = s;
+    if (langdir[0])
+        MultiByteToWideChar(CP_UTF8, 0, langdir, -1, g_custom_lang_dir, MAX_PATH);
+    win_scan_langs();
+    if (lang[0]) {
+        for (int i = 0; i < g_lang_count; i++) {
+            if (strcmp(g_lang_stems[i], lang) != 0) continue;
+            char path_utf8[MAX_PATH * 3];
+            if (WideCharToMultiByte(CP_UTF8, 0, g_lang_paths[i], -1,
+                                    path_utf8, sizeof(path_utf8), NULL, NULL) > 0) {
+                if (ui_load_lang_file(path_utf8, g_lang_stems[i])) pt_set_lang(PT_LANG_EXT);
+            }
+            break;
+        }
+    }
+}
+
+static void win_save_config(void)
+{
+    if (!g_ini_path[0]) return;
+    if (!g_settings.save_config) { _wremove(g_ini_path); return; }
+    char buf[512];
+    core_serialize_settings(&g_settings, buf, sizeof(buf));
+    FILE *f = _wfopen(g_ini_path, L"wb");
+    if (!f) return;
+    fputs(buf, f);
+    if (pt_lang() == PT_LANG_EXT && ui_ext_lang_name()[0])
+        fprintf(f, "lang=%s\n", ui_ext_lang_name());
+    if (g_custom_lang_dir[0]) {
+        char dir_u8[MAX_PATH * 3];
+        if (WideCharToMultiByte(CP_UTF8, 0, g_custom_lang_dir, -1,
+                                dir_u8, sizeof(dir_u8), NULL, NULL) > 0)
+            fprintf(f, "langdir=%s\n", dir_u8);
+    }
+    fclose(f);
+}
+
 /* ---------- 设置界面 ---------- */
 
 static const wchar_t *row_title(int row) { return pt_wstr(pt_row_title(row)); }
@@ -1023,6 +1284,26 @@ static void show_menu2(int row)
     InvalidateRect(g_main_hwnd, NULL, TRUE);
 }
 
+static void show_menu_lang(void)
+{
+    g_openRow = PT_OPEN_LANG;
+    g_openLevel = 1;
+    if (g_menu3_hwnd) ShowWindow(g_menu3_hwnd, SW_HIDE);
+    if (g_num_edit) ShowWindow(g_num_edit, SW_HIDE);
+    win_scan_langs();
+    refresh_layout();
+    RECT mr;
+    GetWindowRect(g_main_hwnd, &mr);
+    POINT origin = { 0, 0 };
+    ClientToScreen(g_main_hwnd, &origin);
+    int sy = origin.y + (int)g_ui.pad;
+    SetWindowPos(g_menu2_hwnd, NULL, mr.right - 2, sy,
+                 (int)g_ui.menu_lang_w, (int)g_ui.menu_lang_h, SWP_NOACTIVATE);
+    ShowWindow(g_menu2_hwnd, SW_SHOWNA);
+    InvalidateRect(g_menu2_hwnd, NULL, TRUE);
+    InvalidateRect(g_main_hwnd, NULL, TRUE);
+}
+
 static void show_menu3(int item)
 {
     g_openLevel = 2;
@@ -1088,21 +1369,35 @@ static void main_paint(HWND hwnd)
         swprintf(line, 128, pt_wstr(PT_ID_ROW_FMT), row_title(i), val);
         draw_btn(dc, g_ui.rows[i], line, g_openRow == i, NULL, FALSE);
     }
+    draw_btn(dc, g_ui.b_readme, pt_wstr(PT_ID_BTN_README), FALSE, NULL, TRUE);
     draw_btn(dc, g_ui.b_zh, pt_wstr(PT_ID_BTN_ZH), pt_lang() == PT_LANG_ZH, NULL, TRUE);
     draw_btn(dc, g_ui.b_en, pt_wstr(PT_ID_BTN_EN), pt_lang() == PT_LANG_EN, NULL, TRUE);
-    draw_btn(dc, g_ui.b_readme, pt_wstr(PT_ID_BTN_README), FALSE, NULL, TRUE);
+    draw_btn(dc, g_ui.b_other, pt_wstr(PT_ID_BTN_OTHER), g_openRow == PT_OPEN_LANG, NULL, TRUE);
     int active = ui_profile_index(&g_draft);
     for (int i = 0; i < PT_PROFILE_COUNT; i++) {
         draw_btn(dc, g_ui.b_preset[i],
                  pt_wstr((PtStrId)(PT_ID_BTN_PROFILE_GENTLE + i)), active == i, NULL, TRUE);
     }
+    draw_btn(dc, g_ui.b_save, pt_wstr(PT_ID_BTN_SAVE), g_draft.save_config, NULL, TRUE);
     draw_btn(dc, g_ui.b_ok, pt_wstr(PT_ID_BTN_OK), TRUE, NULL, TRUE);
     draw_btn(dc, g_ui.b_cancel, pt_wstr(PT_ID_BTN_EXIT), FALSE, NULL, TRUE);
     draw_btn(dc, g_ui.b_about, pt_wstr(PT_ID_BTN_ABOUT), FALSE, NULL, TRUE);
     EndPaint(hwnd, &ps);
 }
 
-static void menu2_paint(HWND hwnd)
+static void lang_label(int k, wchar_t *out, int len)
+{
+    int files = g_lang_count > 0 ? g_lang_count : 1;
+    const char *utf8;
+    if (k < g_lang_count) utf8 = g_lang_labels[k];
+    else if (k < files) utf8 = pt_str(PT_ID_LANG_NONE);
+    else if (k == files) utf8 = pt_str(PT_ID_LANG_CHOOSE_DIR);
+    else utf8 = pt_str(PT_ID_LANG_DOWNLOAD);
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out, len);
+    out[len - 1] = 0;
+}
+
+static void menu_lang_paint(HWND hwnd)
 {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(hwnd, &ps);
@@ -1111,7 +1406,91 @@ static void menu2_paint(HWND hwnd)
     HBRUSH bg = CreateSolidBrush(RGB(248, 248, 248));
     FillRect(dc, &cr, bg);
     DeleteObject(bg);
+    int files = g_lang_count > 0 ? g_lang_count : 1;
+    int n = files + 2;
+    for (int k = 0; k < n && k < PT_LANG_MENU_MAX; k++) {
+        wchar_t label[128];
+        lang_label(k, label, 128);
+        BOOL sel = k < files && g_lang_count > 0 && pt_lang() == PT_LANG_EXT
+                   && strcmp(ui_ext_lang_name(), g_lang_stems[k]) == 0;
+        draw_btn(dc, g_ui.menu_lang_items[k], label, sel, NULL, FALSE);
+        if (k == files - 1) {
+            UiBox b = g_ui.menu_lang_items[k];
+            RECT sep = { (int)(b.x + g_ui.gap), (int)(b.y + b.h + 1),
+                         (int)(b.x + b.w - g_ui.gap), (int)(b.y + b.h + 2) };
+            HBRUSH sb = CreateSolidBrush(RGB(190, 190, 190));
+            FillRect(dc, &sep, sb);
+            DeleteObject(sb);
+        }
+    }
+    EndPaint(hwnd, &ps);
+}
+
+static BOOL win_pick_lang_dir(wchar_t *out)
+{
+    BROWSEINFOW bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.hwndOwner = g_main_hwnd;
+    bi.lpszTitle = pt_wstr(PT_ID_LANG_CHOOSE_DIR);
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return FALSE;
+    BOOL ok = SHGetPathFromIDListW(pidl, out);
+    CoTaskMemFree(pidl);
+    return ok && out[0];
+}
+
+static void menu_lang_click(int x, int y)
+{
+    int files = g_lang_count > 0 ? g_lang_count : 1;
+    int n = files + 2;
+    for (int k = 0; k < n && k < PT_LANG_MENU_MAX; k++) {
+        if (!in_box(g_ui.menu_lang_items[k], x, y)) continue;
+        if (k < files) {
+            if (k < g_lang_count) {
+                char path_utf8[MAX_PATH * 3];
+                if (WideCharToMultiByte(CP_UTF8, 0, g_lang_paths[k], -1,
+                                        path_utf8, sizeof(path_utf8), NULL, NULL) > 0) {
+                    if (!ui_load_lang_file(path_utf8, g_lang_stems[k]))
+                        MessageBeep(MB_ICONEXCLAMATION);
+                    else pt_set_lang(PT_LANG_EXT);
+                }
+            }
+            close_menus();
+            apply_layout();
+        } else if (k == files) {
+            wchar_t chosen[MAX_PATH];
+            if (win_pick_lang_dir(chosen)) {
+                wcscpy(g_custom_lang_dir, chosen);
+                win_scan_langs();
+                refresh_layout();
+                SetWindowPos(g_menu2_hwnd, NULL, 0, 0,
+                             (int)g_ui.menu_lang_w, (int)g_ui.menu_lang_h,
+                             SWP_NOMOVE | SWP_NOACTIVATE);
+                InvalidateRect(g_menu2_hwnd, NULL, TRUE);
+                InvalidateRect(g_main_hwnd, NULL, TRUE);
+            }
+        } else {
+            ShellExecuteW(NULL, L"open", PPTCOUNTDOWN_GITHUB_LANG_URL_WIDE,
+                          NULL, NULL, SW_SHOWNORMAL);
+            close_menus();
+        }
+        return;
+    }
+}
+
+static void menu2_paint(HWND hwnd)
+{
+    if (g_openRow == PT_OPEN_LANG) { menu_lang_paint(hwnd); return; }
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    HBRUSH bg = CreateSolidBrush(RGB(248, 248, 248));
+    FillRect(dc, &cr, bg);
+    DeleteObject(bg);
     if (g_openRow < 0) { EndPaint(hwnd, &ps); return; }
+    if (g_openRow == PT_OPEN_LANG) { EndPaint(hwnd, &ps); return; }
     int n = pt_menu2_count(g_openRow);
     for (int k = 0; k < n; k++) {
         wchar_t label[64];
@@ -1158,11 +1537,23 @@ static void menu3_paint(HWND hwnd)
 
 static void main_click(int x, int y)
 {
+    if (in_box(g_ui.b_readme, x, y)) {
+        const wchar_t *url = pt_lang() == PT_LANG_ZH
+                             ? PPTCOUNTDOWN_GITHUB_README_URL_WIDE
+                             : PPTCOUNTDOWN_GITHUB_EN_README_URL_WIDE;
+        ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
+        return;
+    }
     if (in_box(g_ui.b_zh, x, y)) { apply_lang(PT_LANG_ZH); return; }
     if (in_box(g_ui.b_en, x, y)) { apply_lang(PT_LANG_EN); return; }
-    if (in_box(g_ui.b_readme, x, y)) {
-        ShellExecuteW(NULL, L"open", PPTCOUNTDOWN_GITHUB_README_URL_WIDE,
-                      NULL, NULL, SW_SHOWNORMAL);
+    if (in_box(g_ui.b_other, x, y)) {
+        if (g_openRow == PT_OPEN_LANG) close_menus();
+        else show_menu_lang();
+        return;
+    }
+    if (in_box(g_ui.b_save, x, y)) {
+        g_draft.save_config = !g_draft.save_config;
+        apply_layout();
         return;
     }
     if (in_box(g_ui.b_ok, x, y)) { g_modal_ok = TRUE; g_modal_done = TRUE; return; }
@@ -1188,6 +1579,7 @@ static void main_click(int x, int y)
 
 static void menu2_click(int x, int y)
 {
+    if (g_openRow == PT_OPEN_LANG) { menu_lang_click(x, y); return; }
     if (g_openRow < 0) return;
     int n = pt_menu2_count(g_openRow);
     for (int k = 0; k < n; k++) {
@@ -1387,12 +1779,28 @@ static BOOL show_settings(void)
     g_menu3_hwnd = NULL;
     g_num_edit = NULL;
     if (g_modal_quit) g_running = FALSE;
-    else if (g_modal_ok) g_settings = g_draft;
+    else if (g_modal_ok) { g_settings = g_draft; win_save_config(); }
     return g_modal_ok;
+}
+
+static void overlay_memdc_free(void)
+{
+    if (g_memdc) {
+        SelectObject(g_memdc, g_memold);
+        DeleteDC(g_memdc);
+        g_memdc = NULL;
+    }
+    if (g_membmp) {
+        DeleteObject(g_membmp);
+        g_membmp = NULL;
+    }
+    g_memold = NULL;
+    g_mem_w = g_mem_h = 0;
 }
 
 static void win_cleanup(void)
 {
+    overlay_memdc_free();
     win_temp_remove();
     for (int i = 0; i < g_hwnd_count; i++) DestroyWindow(g_hwnd[i]);
     free(g_hwnd);
@@ -1415,7 +1823,10 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
 
     core_set_platform(&g_core_ops);
     CoInitialize(NULL);
+    win_app_paths();
+    win_scan_langs();
     settings_defaults(&g_settings);
+    win_load_config();
 
     if (!show_settings()) {
         win_cleanup();

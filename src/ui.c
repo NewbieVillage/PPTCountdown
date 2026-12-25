@@ -1,12 +1,26 @@
 #include "ui.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
 #include <windows.h>
 #endif
 
+static const char *const k_names[PT_STR_COUNT][2] = {
+#define PT_STR_ENTRY(id, zh, en) { zh, en },
+    PT_STRING_LIST(PT_STR_ENTRY)
+#undef PT_STR_ENTRY
+};
+static const char *const k_str_keys[PT_STR_COUNT] = {
+#define PT_STR_KEY(id, zh, en) #id,
+    PT_STRING_LIST(PT_STR_KEY)
+#undef PT_STR_KEY
+};
+
 static PtLang g_lang = PT_LANG_ZH;
+static char *g_ext_str[PT_STR_COUNT];
+static char g_ext_lang_name[64];
 
 #ifdef _WIN32
 static wchar_t g_wstr_cache[PT_STR_COUNT][160];
@@ -17,7 +31,7 @@ PtLang pt_lang(void) { return g_lang; }
 
 void pt_set_lang(PtLang lang)
 {
-    g_lang = (lang == PT_LANG_EN) ? PT_LANG_EN : PT_LANG_ZH;
+    if (lang >= 0 && lang < PT_LANG_COUNT) g_lang = lang;
 #ifdef _WIN32
     memset(g_wstr_ready, 0, sizeof(g_wstr_ready));
 #endif
@@ -25,13 +39,155 @@ void pt_set_lang(PtLang lang)
 
 const char *pt_str(PtStrId id)
 {
-    static const char *const names[PT_STR_COUNT][2] = {
-#define PT_STR_ENTRY(id, zh, en) { zh, en },
-        PT_STRING_LIST(PT_STR_ENTRY)
-#undef PT_STR_ENTRY
-    };
     if (id < 0 || id >= PT_STR_COUNT) return "";
-    return names[id][g_lang];
+    if (g_lang == PT_LANG_EXT) return g_ext_str[id] ? g_ext_str[id] : k_names[id][1];
+    return k_names[id][g_lang == PT_LANG_EN ? 1 : 0];
+}
+
+static char *pt_dup(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+static bool placeholders_ok(const char *fmt, const char *ref)
+{
+    int s1 = 0, d1 = 0, s2 = 0, d2 = 0;
+    for (const char *p = fmt; *p; p++) {
+        if (*p != '%') continue;
+        char c = p[1];
+        if (c == 's') { s1++; p++; }
+        else if (c == 'd') { d1++; p++; }
+        else if (c == '%') p++;
+        else return false;
+    }
+    for (const char *p = ref; *p; p++) {
+        if (*p != '%') continue;
+        if (p[1] == 's') { s2++; p++; }
+        else if (p[1] == 'd') { d2++; p++; }
+    }
+    return s1 == s2 && d1 == d2;
+}
+
+int ui_lang_priority(const char *stem)
+{
+    static const char *const order[] = {
+        "zh-TW",                    /* 繁体中文优先，体现中文友好 */
+        "es", "ar", "fr", "ru",     /* 联合国官方语言（简中/英文已内置） */
+        "hi", "bn", "pt", "id", "ur", "de", "ja", "vi", "ko" /* 其余按使用人口 */
+    };
+    if (!stem) return 1000;
+    for (int i = 0; i < (int)(sizeof(order) / sizeof(order[0])); i++)
+        if (strcmp(stem, order[i]) == 0) return i;
+    return 1000;
+}
+
+void ui_clear_ext_lang(void)
+{
+    for (int i = 0; i < PT_STR_COUNT; i++) {
+        free(g_ext_str[i]);
+        g_ext_str[i] = NULL;
+    }
+    g_ext_lang_name[0] = 0;
+}
+
+const char *ui_ext_lang_name(void) { return g_ext_lang_name; }
+
+void ui_lang_display_name(const char *path, const char *fallback, char *out, size_t len)
+{
+    if (!out || len == 0) return;
+    if (fallback && *fallback) {
+        strncpy(out, fallback, len - 1);
+        out[len - 1] = 0;
+    } else out[0] = 0;
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    const char *p = buf;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t line_len = nl ? (size_t)(nl - p) : strlen(p);
+        if (line_len >= sizeof(buf)) line_len = sizeof(buf) - 1;
+        char line[1024];
+        memcpy(line, p, line_len);
+        line[line_len] = 0;
+        p = nl ? nl + 1 : p + strlen(p);
+        size_t t = strlen(line);
+        while (t && (line[t - 1] == '\r' || line[t - 1] == ' ')) line[--t] = 0;
+        if (strncmp(line, "LANG_NAME=", 10) == 0) {
+            const char *val = line + 10;
+            if (*val && strlen(val) < len) {
+                strcpy(out, val);
+            }
+            return;
+        }
+    }
+}
+
+bool ui_load_lang_file(const char *path, const char *name)
+{
+    if (!path || !*path) return false;
+    ui_clear_ext_lang();
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char buf[65537];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    int loaded = 0;
+    char line[1024];
+    const char *p = buf;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = 0;
+        p = nl ? nl + 1 : p + strlen(p);
+        size_t t = strlen(line);
+        while (t && (line[t - 1] == '\r' || line[t - 1] == ' ')) line[--t] = 0;
+        if (t == 0 || line[0] == '#') continue;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        const char *key = line, *val = eq + 1;
+        int idx = -1;
+        for (int i = 0; i < PT_STR_COUNT; i++) {
+            if (strcmp(k_str_keys[i], key) == 0) { idx = i; break; }
+        }
+        if (idx < 0 || !placeholders_ok(val, k_names[idx][1])) continue;
+        char out[1024];
+        size_t o = 0;
+        for (const char *q = val; *q && o + 1 < sizeof(out); q++) {
+            if (*q == '\\' && q[1] == 'n') { out[o++] = '\n'; q++; }
+            else if (*q == '\\' && q[1] == '\\') { out[o++] = '\\'; q++; }
+            else out[o++] = *q;
+        }
+        out[o] = 0;
+        if (g_ext_str[idx]) continue; /* 重复键取第一条 */
+        g_ext_str[idx] = pt_dup(out);
+        if (g_ext_str[idx]) loaded++;
+    }
+    if (loaded == 0) { ui_clear_ext_lang(); return false; }
+    if (name && *name) {
+        size_t k = 0;
+        for (const char *q = name; *q && k + 1 < sizeof(g_ext_lang_name); q++) {
+            if ((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') ||
+                (*q >= '0' && *q <= '9') || *q == '_' || *q == '-')
+                g_ext_lang_name[k++] = *q;
+        }
+        g_ext_lang_name[k] = 0;
+    }
+#ifdef _WIN32
+    memset(g_wstr_ready, 0, sizeof(g_wstr_ready));
+#endif
+    return true;
 }
 
 #ifdef _WIN32
@@ -270,7 +426,9 @@ double ui_timer_font_scale(const Settings *s)
 
 void ui_apply_profile(Settings *s, int profile)
 {
+    bool save = s->save_config;
     settings_defaults(s);
+    s->save_config = save;
     if (profile == 1) {
         s->show_ext = false;
         s->sound_on = false;
@@ -286,6 +444,7 @@ int ui_profile_index(const Settings *s)
 {
     for (int i = 0; i < PT_PROFILE_COUNT; i++) {
         Settings p;
+        settings_defaults(&p);
         ui_apply_profile(&p, i);
         if (p.duration_min == s->duration_min &&
             memcmp(p.bg, s->bg, 3) == 0 && memcmp(p.fg, s->fg, 3) == 0 &&
@@ -315,8 +474,11 @@ double ui_btn_width(const UiLayout *m, const UiMetricsOps *ops,
 }
 
 void ui_layout(UiLayout *m, const Settings *s, int open_row, int third_kind,
+               int lang_count, const char *const *lang_names,
                const UiMetricsOps *ops)
 {
+    if (lang_count < 0) lang_count = 0;
+    if (lang_count > PT_EXT_LANG_MAX_FILES) lang_count = PT_EXT_LANG_MAX_FILES;
     double f = ops->font_size;
     m->pad = f * 0.4;
     m->gap = f * 0.2;
@@ -347,15 +509,17 @@ void ui_layout(UiLayout *m, const Settings *s, int open_row, int third_kind,
     }
     preset_total += (PT_PROFILE_COUNT - 1) * m->gap;
     if (preset_total > need) need = preset_total;
+    double w_save = ui_btn_width(m, ops, pt_str(PT_ID_BTN_SAVE), false, false);
     double w_ok = ui_btn_width(m, ops, pt_str(PT_ID_BTN_OK), false, false);
     double w_exit = ui_btn_width(m, ops, pt_str(PT_ID_BTN_EXIT), false, false);
     double w_about = ui_btn_width(m, ops, pt_str(PT_ID_BTN_ABOUT), false, false);
-    double bottom = w_ok + w_exit + w_about + 2 * m->gap;
+    double bottom = w_save + w_ok + w_exit + w_about + 3 * m->gap;
     if (bottom > need) need = bottom;
     double wz = ui_btn_width(m, ops, pt_str(PT_ID_BTN_ZH), false, false);
     double we = ui_btn_width(m, ops, pt_str(PT_ID_BTN_EN), false, false);
     double wr = ui_btn_width(m, ops, pt_str(PT_ID_BTN_README), false, false);
-    double lang = wz + we + wr + 2 * m->gap;
+    double wo = ui_btn_width(m, ops, pt_str(PT_ID_BTN_OTHER), false, false);
+    double lang = wr + wz + we + wo + 3 * m->gap;
     if (lang > need) need = lang;
     double cap_min = 80 + ops->title_extra + 2 * m->pad;
     if (cap_min > need) need = cap_min;
@@ -363,9 +527,10 @@ void ui_layout(UiLayout *m, const Settings *s, int open_row, int third_kind,
 
     double y = m->pad;
     double lang_x = (m->main_w - lang) / 2;
-    m->b_zh = ui_box(lang_x, y, wz, m->item_h);
-    m->b_en = ui_box(lang_x + wz + m->gap, y, we, m->item_h);
-    m->b_readme = ui_box(lang_x + wz + we + 2 * m->gap, y, wr, m->item_h);
+    m->b_readme = ui_box(lang_x, y, wr, m->item_h);
+    m->b_zh = ui_box(lang_x + wr + m->gap, y, wz, m->item_h);
+    m->b_en = ui_box(lang_x + wr + wz + 2 * m->gap, y, we, m->item_h);
+    m->b_other = ui_box(lang_x + wr + wz + we + 3 * m->gap, y, wo, m->item_h);
     y += m->item_h + m->gap;
 
     for (int i = 0; i < PT_ROW_COUNT; i++) {
@@ -390,17 +555,20 @@ void ui_layout(UiLayout *m, const Settings *s, int open_row, int third_kind,
     }
     y += m->item_h + m->gap;
 
-    avail = m->main_w - 2 * m->pad - 2 * m->gap;
-    total = w_ok + w_exit + w_about;
+    avail = m->main_w - 2 * m->pad - 3 * m->gap;
+    total = w_save + w_ok + w_exit + w_about;
     if (total > avail) {
+        w_save = w_save * avail / total;
         w_ok = w_ok * avail / total;
         w_exit = w_exit * avail / total;
-        w_about = avail - w_ok - w_exit;
+        w_about = avail - w_save - w_ok - w_exit;
     } else {
-        double extra = (avail - total) / 3;
-        w_ok += extra; w_exit += extra; w_about = avail - w_ok - w_exit;
+        double extra = (avail - total) / 4;
+        w_save += extra; w_ok += extra; w_exit += extra;
+        w_about = avail - w_save - w_ok - w_exit;
     }
-    m->b_ok = ui_box(m->pad, y, w_ok, m->item_h);
+    m->b_save = ui_box(m->pad, y, w_save, m->item_h);
+    m->b_ok = ui_box(m->b_save.x + w_save + m->gap, y, w_ok, m->item_h);
     m->b_cancel = ui_box(m->b_ok.x + w_ok + m->gap, y, w_exit, m->item_h);
     m->b_about = ui_box(m->b_cancel.x + w_exit + m->gap, y, w_about, m->item_h);
     m->main_h = y + m->item_h + m->pad;
@@ -447,5 +615,32 @@ void ui_layout(UiLayout *m, const Settings *s, int open_row, int third_kind,
             b.w = cw;
         }
         m->menu3_items[k] = b;
+    }
+
+    if (open_row == PT_OPEN_LANG) {
+        int files = lang_count > 0 ? lang_count : 1;
+        int n = files + 2;
+        if (n > PT_LANG_MENU_MAX) n = PT_LANG_MENU_MAX;
+        double mlw = 0;
+        for (int k = 0; k < n; k++) {
+            const char *label;
+            if (k < lang_count && lang_names && lang_names[k]) label = lang_names[k];
+            else if (k < files) label = pt_str(PT_ID_LANG_NONE);
+            else if (k == n - 2) label = pt_str(PT_ID_LANG_CHOOSE_DIR);
+            else label = pt_str(PT_ID_LANG_DOWNLOAD);
+            double w = ui_btn_width(m, ops, label, false, false);
+            if (w > mlw) mlw = w;
+        }
+        m->menu_lang_w = mlw + 2 * m->pad;
+        m->menu_lang_h = 2 * m->pad + n * m->item_h + (n - 1) * m->gap + (m->gap + 2);
+        double sep = m->gap + 2;
+        for (int k = 0; k < n; k++) {
+            double extra_y = (k >= files) ? sep : 0;
+            m->menu_lang_items[k] = ui_box(m->pad,
+                m->pad + k * (m->item_h + m->gap) + extra_y, mlw, m->item_h);
+        }
+    } else {
+        m->menu_lang_w = 0;
+        m->menu_lang_h = 0;
     }
 }

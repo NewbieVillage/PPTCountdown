@@ -31,7 +31,8 @@ APP="$DIST/$APP_NAME.app"
 BIN="$APP/Contents/MacOS/$APP_NAME"
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp resources/PPTCountdown.icns "$APP/Contents/Resources/PPTCountdown.icns"
 sed -e "s|@VERSION@|$VERSION|g" \
     -e "s|@APP_NAME@|$APP_NAME|g" \
     -e "s|@APP_NAME_ZH@|$APP_NAME_ZH|g" \

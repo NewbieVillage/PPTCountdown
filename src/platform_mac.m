@@ -7,6 +7,7 @@
 #include "version.h"
 #include "ui.h"
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -41,6 +42,16 @@ static NSWindow *g_menu2;
 static NSWindow *g_menu3;
 static NSWindow *g_settingsWindow;
 static NSTextField *g_numField;
+
+static NSString *g_appDir;
+static NSString *g_iniPath;
+static NSString *g_langDir;
+static NSString *g_customLangDir;
+static NSString *g_langPaths[PT_EXT_LANG_MAX_FILES];
+static char g_langStems[PT_EXT_LANG_MAX_FILES][64];
+static char g_langLabels[PT_EXT_LANG_MAX_FILES][128];
+static const char *g_langPtrs[PT_EXT_LANG_MAX_FILES];
+static int g_langCount;
 
 static void mac_open_settings(void);
 static void mac_rebuild_panels(void);
@@ -177,8 +188,14 @@ static void mac_exit_slideshow(void)
 
 static void mac_temp_write(const Settings *s)
 {
-    FILE *f = fopen([ppt_temp_path() fileSystemRepresentation], "w");
-    if (!f) return;
+    NSString *nsPath = ppt_temp_path();
+    const char *path = [nsPath fileSystemRepresentation];
+    /* 先解链（不跟随符号链接），再 O_EXCL 独占创建 */
+    remove(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); return; }
     char buf[256];
     core_serialize_settings(s, buf, sizeof(buf));
     fputs(buf, f);
@@ -187,7 +204,8 @@ static void mac_temp_write(const Settings *s)
 
 static void mac_temp_remove(void)
 {
-    remove([ppt_temp_path() fileSystemRepresentation]);
+    NSString *nsPath = ppt_temp_path();
+    remove([nsPath fileSystemRepresentation]);
 }
 
 static CGFloat ui_font_pt_for(const Settings *s)
@@ -210,7 +228,8 @@ static double mac_text_width(const char *utf8)
 
 static CorePlatform g_core_ops = {
     mac_now_ms, mac_foreground, mac_slideshow_active, mac_presenter_exists,
-    mac_beep, mac_exit_slideshow, mac_temp_write, mac_temp_remove
+    mac_beep, mac_exit_slideshow, mac_temp_write, mac_temp_remove,
+    NULL
 };
 
 static UiMetricsOps g_ui_ops = { UI_FONT_PT_SMALL, 70, mac_text_width };
@@ -218,7 +237,8 @@ static UiMetricsOps g_ui_ops = { UI_FONT_PT_SMALL, 70, mac_text_width };
 static void refresh_layout(void)
 {
     g_ui_ops.font_size = ui_font_pt();
-    ui_layout(&g_ui, &g_draft, g_openRow, g_thirdKind, &g_ui_ops);
+    ui_layout(&g_ui, &g_draft, g_openRow, g_thirdKind,
+              g_langCount, g_langPtrs, &g_ui_ops);
 }
 
 /* ---------- 悬浮窗 ---------- */
@@ -391,6 +411,131 @@ static void snap_top(void)
 
 @end
 
+/* ---------- 可选配置与外置语言文件（配置在 .app 目录，语言另可指定目录） ---------- */
+
+static void mac_app_paths(void)
+{
+    NSString *bundle = [[NSBundle mainBundle] bundlePath];
+    g_appDir = bundle ? [bundle stringByDeletingLastPathComponent] : NSHomeDirectory();
+    NSString *name = [NSString stringWithUTF8String:PPTCOUNTDOWN_APP_NAME];
+    g_iniPath = [g_appDir stringByAppendingPathComponent:
+                 [name stringByAppendingString:@".ini"]];
+    g_langDir = [g_appDir stringByAppendingPathComponent:@"lang"];
+}
+
+static void mac_scan_dir(NSString *dir)
+{
+    if (!dir || g_langCount >= PT_EXT_LANG_MAX_FILES) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *files = [fm contentsOfDirectoryAtPath:dir error:nil];
+    if (!files) return;
+    NSArray *sorted = [files sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    for (NSString *f in sorted) {
+        if (g_langCount >= PT_EXT_LANG_MAX_FILES) break;
+        if (![[f pathExtension] isEqualToString:@"lang"]) continue;
+        NSString *stem = [f stringByDeletingPathExtension];
+        if (stem.length == 0 || stem.length >= 64) continue;
+        const char *u8 = [stem UTF8String];
+        if (!u8) continue;
+        int dup = 0;
+        for (int i = 0; i < g_langCount; i++)
+            if (strcmp(g_langStems[i], u8) == 0) { dup = 1; break; }
+        if (dup) continue;
+        NSString *path = [dir stringByAppendingPathComponent:f];
+        strcpy(g_langStems[g_langCount], u8);
+        g_langPaths[g_langCount] = path;
+        ui_lang_display_name([path fileSystemRepresentation], u8,
+                             g_langLabels[g_langCount], sizeof(g_langLabels[0]));
+        g_langPtrs[g_langCount] = g_langLabels[g_langCount];
+        g_langCount++;
+    }
+}
+
+static void mac_sort_langs(void)
+{
+    for (int i = 1; i < g_langCount; i++) {
+        int pi = ui_lang_priority(g_langStems[i]);
+        int j = i - 1;
+        while (j >= 0 && ui_lang_priority(g_langStems[j]) > pi) j--;
+        if (j == i - 1) continue;
+        char stem[64], label[128];
+        NSString *path = g_langPaths[i];
+        strcpy(stem, g_langStems[i]); strcpy(label, g_langLabels[i]);
+        for (int k = i; k > j + 1; k--) {
+            strcpy(g_langStems[k], g_langStems[k - 1]);
+            strcpy(g_langLabels[k], g_langLabels[k - 1]);
+            g_langPaths[k] = g_langPaths[k - 1];
+        }
+        strcpy(g_langStems[j + 1], stem);
+        strcpy(g_langLabels[j + 1], label);
+        g_langPaths[j + 1] = path;
+    }
+    for (int i = 0; i < g_langCount; i++) g_langPtrs[i] = g_langLabels[i];
+}
+
+static void mac_scan_langs(void)
+{
+    g_langCount = 0;
+    mac_scan_dir(g_langDir);
+    mac_scan_dir(g_customLangDir);
+    mac_sort_langs();
+}
+
+static void mac_load_config(void)
+{
+    if (!g_iniPath) return;
+    NSData *data = [NSData dataWithContentsOfFile:g_iniPath];
+    if (!data || data.length == 0) return;
+    char buf[8192];
+    size_t n = data.length < sizeof(buf) - 1 ? data.length : sizeof(buf) - 1;
+    memcpy(buf, data.bytes, n);
+    buf[n] = 0;
+    Settings s;
+    char lang[64], langdir[1024];
+    if (!core_parse_settings(buf, &s, lang, sizeof(lang),
+                             langdir, sizeof(langdir))) return;
+    g_settings = s;
+    if (langdir[0]) {
+        NSString *ns = [NSString stringWithUTF8String:langdir];
+        if (ns) g_customLangDir = ns;
+    }
+    mac_scan_langs();
+    if (lang[0]) {
+        for (int i = 0; i < g_langCount; i++) {
+            if (strcmp(g_langStems[i], lang) != 0) continue;
+            if (ui_load_lang_file([g_langPaths[i] fileSystemRepresentation], g_langStems[i]))
+                pt_set_lang(PT_LANG_EXT);
+            break;
+        }
+    }
+}
+
+static void mac_save_config(void)
+{
+    if (!g_iniPath) return;
+    if (!g_settings.save_config) {
+        [[NSFileManager defaultManager] removeItemAtPath:g_iniPath error:nil];
+        return;
+    }
+    char buf[512];
+    core_serialize_settings(&g_settings, buf, sizeof(buf));
+    NSMutableString *text = [NSMutableString stringWithUTF8String:buf];
+    if (pt_lang() == PT_LANG_EXT && ui_ext_lang_name()[0])
+        [text appendFormat:@"lang=%s\n", ui_ext_lang_name()];
+    if (g_customLangDir)
+        [text appendFormat:@"langdir=%s\n", [g_customLangDir UTF8String]];
+    [text writeToFile:g_iniPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static NSString *mac_lang_label(int k)
+{
+    int files = g_langCount > 0 ? g_langCount : 1;
+    if (k < g_langCount) return [NSString stringWithUTF8String:g_langLabels[k]];
+    if (k < files) return pt_nsstr(PT_ID_LANG_NONE);
+    if (k == files) return pt_nsstr(PT_ID_LANG_CHOOSE_DIR);
+    return pt_nsstr(PT_ID_LANG_DOWNLOAD);
+}
+
 /* ---------- 设置界面 ---------- */
 
 @interface MenuPanel : NSWindow
@@ -508,6 +653,27 @@ static void mac_show_menu2(SettingsView *view, int row)
     [view setNeedsDisplay:YES];
 }
 
+static void mac_show_menu_lang(SettingsView *view)
+{
+    g_openRow = PT_OPEN_LANG;
+    g_openLevel = 1;
+    mac_scan_langs();
+    refresh_layout();
+    [g_menu3 orderOut:nil];
+    [g_numField setHidden:YES];
+    NSRect mainFrame = [[view window] frame];
+    NSRect topWindow = [view convertRect:NSMakeRect(0, 0, 1, 1) toView:nil];
+    NSRect topScreen = [[view window] convertRectToScreen:topWindow];
+    NSRect r2 = NSMakeRect(NSMaxX(mainFrame) - 2,
+                           NSMaxY(topScreen) - g_ui.menu_lang_h,
+                           g_ui.menu_lang_w, g_ui.menu_lang_h);
+    [g_menu2 setFrame:r2 display:YES];
+    [g_menu2 orderFront:nil];
+    [g_menu2.contentView setNeedsDisplay:YES];
+    [g_menu2.contentView displayIfNeeded];
+    [view setNeedsDisplay:YES];
+}
+
 static void mac_show_menu3(int item)
 {
     g_openLevel = 2;
@@ -545,6 +711,23 @@ static void mac_show_menu3(int item)
     [[NSColor colorWithCalibratedWhite:0.97 alpha:1.0] setFill];
     NSRectFill(bounds);
     if (self.level == 2) {
+        if (g_openRow == PT_OPEN_LANG) {
+            int files = g_langCount > 0 ? g_langCount : 1;
+            int n = files + 2;
+            for (int k = 0; k < n && k < PT_LANG_MENU_MAX; k++) {
+                UiBox b = g_ui.menu_lang_items[k];
+                BOOL sel = k < files && g_langCount > 0 && pt_lang() == PT_LANG_EXT
+                           && strcmp(ui_ext_lang_name(), g_langStems[k]) == 0;
+                mac_draw_btn(b, mac_lang_label(k), sel, NULL, NO);
+                if (k == files - 1) {
+                    NSRect sep = NSMakeRect(b.x + g_ui.gap, b.y + b.h + 1,
+                                            b.w - 2 * g_ui.gap, 1);
+                    [[NSColor colorWithCalibratedWhite:0.75 alpha:1.0] setFill];
+                    NSRectFill(sep);
+                }
+            }
+            return;
+        }
         if (g_openRow < 0) return;
         int n = pt_menu2_count(g_openRow);
         for (int k = 0; k < n; k++) {
@@ -581,6 +764,48 @@ static void mac_show_menu3(int item)
     NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
     SettingsView *sv = (SettingsView *)[[self window] delegate];
     if (self.level == 2) {
+        if (g_openRow == PT_OPEN_LANG) {
+            int files = g_langCount > 0 ? g_langCount : 1;
+            int n = files + 2;
+            for (int k = 0; k < n && k < PT_LANG_MENU_MAX; k++) {
+                if (!mac_hit(g_ui.menu_lang_items[k], p)) continue;
+                if (k < files) {
+                    if (k < g_langCount) {
+                        if (!ui_load_lang_file([g_langPaths[k] fileSystemRepresentation], g_langStems[k]))
+                            NSBeep();
+                        else pt_set_lang(PT_LANG_EXT);
+                    }
+                    mac_close_menus(sv);
+                    [sv applyLayout];
+                } else if (k == files) {
+                    NSOpenPanel *panel = [NSOpenPanel openPanel];
+                    [panel setCanChooseDirectories:YES];
+                    [panel setCanChooseFiles:NO];
+                    [panel setAllowsMultipleSelection:NO];
+                    [panel setTitle:pt_nsstr(PT_ID_LANG_CHOOSE_DIR)];
+                    if ([panel runModal] == NSModalResponseOK && [panel URL]) {
+                        g_customLangDir = [[panel URL] path];
+                        mac_scan_langs();
+                        refresh_layout();
+                        NSRect mainFrame = [[sv window] frame];
+                        NSRect topWindow = [sv convertRect:NSMakeRect(0, 0, 1, 1) toView:nil];
+                        NSRect topScreen = [[sv window] convertRectToScreen:topWindow];
+                        [g_menu2 setFrame:NSMakeRect(NSMaxX(mainFrame) - 2,
+                                                     NSMaxY(topScreen) - g_ui.menu_lang_h,
+                                                     g_ui.menu_lang_w, g_ui.menu_lang_h)
+                                  display:YES];
+                        [g_menu2.contentView setNeedsDisplay:YES];
+                        [sv setNeedsDisplay:YES];
+                    }
+                } else {
+                    NSString *url = [NSString stringWithUTF8String:PPTCOUNTDOWN_GITHUB_LANG_URL];
+                    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
+                    mac_close_menus(sv);
+                }
+                return;
+            }
+            return;
+        }
         if (g_openRow < 0) return;
         int n = pt_menu2_count(g_openRow);
         for (int k = 0; k < n; k++) {
@@ -658,14 +883,16 @@ static void mac_show_menu3(int item)
     for (int i = 0; i < PT_ROW_COUNT; i++) {
         mac_draw_btn(g_ui.rows[i], mac_row_line(i), g_openRow == i, NULL, NO);
     }
+    mac_draw_btn(g_ui.b_readme, pt_nsstr(PT_ID_BTN_README), NO, NULL, YES);
     mac_draw_btn(g_ui.b_zh, pt_nsstr(PT_ID_BTN_ZH), pt_lang() == PT_LANG_ZH, NULL, YES);
     mac_draw_btn(g_ui.b_en, pt_nsstr(PT_ID_BTN_EN), pt_lang() == PT_LANG_EN, NULL, YES);
-    mac_draw_btn(g_ui.b_readme, pt_nsstr(PT_ID_BTN_README), NO, NULL, YES);
+    mac_draw_btn(g_ui.b_other, pt_nsstr(PT_ID_BTN_OTHER), g_openRow == PT_OPEN_LANG, NULL, YES);
     int active = ui_profile_index(&g_draft);
     for (int i = 0; i < PT_PROFILE_COUNT; i++) {
         mac_draw_btn(g_ui.b_preset[i],
                      pt_nsstr((PtStrId)(PT_ID_BTN_PROFILE_GENTLE + i)), active == i, NULL, YES);
     }
+    mac_draw_btn(g_ui.b_save, pt_nsstr(PT_ID_BTN_SAVE), g_draft.save_config, NULL, YES);
     mac_draw_btn(g_ui.b_ok, pt_nsstr(PT_ID_BTN_OK), YES, NULL, YES);
     mac_draw_btn(g_ui.b_cancel, pt_nsstr(PT_ID_BTN_EXIT), NO, NULL, YES);
     mac_draw_btn(g_ui.b_about, pt_nsstr(PT_ID_BTN_ABOUT), NO, NULL, YES);
@@ -729,11 +956,24 @@ replacementString:(NSString *)string
 - (void)mouseDown:(NSEvent *)event
 {
     NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
+    if (mac_hit(g_ui.b_readme, p)) {
+        const char *u8 = pt_lang() == PT_LANG_ZH
+                         ? PPTCOUNTDOWN_GITHUB_README_URL
+                         : PPTCOUNTDOWN_GITHUB_EN_README_URL;
+        NSString *url = [NSString stringWithUTF8String:u8];
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
+        return;
+    }
     if (mac_hit(g_ui.b_zh, p)) { [self applyLang:PT_LANG_ZH]; return; }
     if (mac_hit(g_ui.b_en, p)) { [self applyLang:PT_LANG_EN]; return; }
-    if (mac_hit(g_ui.b_readme, p)) {
-        NSString *url = [NSString stringWithUTF8String:PPTCOUNTDOWN_GITHUB_README_URL];
-        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
+    if (mac_hit(g_ui.b_other, p)) {
+        if (g_openRow == PT_OPEN_LANG) mac_close_menus(self);
+        else mac_show_menu_lang(self);
+        return;
+    }
+    if (mac_hit(g_ui.b_save, p)) {
+        g_draft.save_config = !g_draft.save_config;
+        [self applyLayout];
         return;
     }
     if (mac_hit(g_ui.b_ok, p)) { self.modalOK = YES; self.done = YES; return; }
@@ -871,7 +1111,7 @@ replacementString:(NSString *)string
     [g_menu3 orderOut:nil];
     [w orderOut:nil];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    if (view.modalOK) g_settings = g_draft;
+    if (view.modalOK) { g_settings = g_draft; mac_save_config(); }
     return view.modalOK ? 1 : 0;
 }
 
@@ -931,27 +1171,32 @@ static void mac_show_about(void)
         NSAlert *alert = [[NSAlert alloc] init];
         [alert setAlertStyle:NSAlertStyleInformational];
         [alert setMessageText:pt_nsstr(PT_ID_ABOUT_TITLE)];
-        [alert setInformativeText:mac_fmt(PT_ID_ABOUT_BODY_FMT,
-            [NSString stringWithUTF8String:PPTCOUNTDOWN_VERSION_STRING],
-            pt_nsstr(PT_ID_COPYRIGHT))];
+        [alert setInformativeText:@""];
         [alert addButtonWithTitle:pt_nsstr(PT_ID_OK_ALERT)];
 
         NSString *path = [NSString stringWithUTF8String:PPTCOUNTDOWN_GITHUB_PATH];
-        NSURL *url = [NSURL URLWithString:
-            [NSString stringWithUTF8String:PPTCOUNTDOWN_GITHUB_README_URL]];
+        const char *u8 = pt_lang() == PT_LANG_ZH
+                         ? PPTCOUNTDOWN_GITHUB_README_URL
+                         : PPTCOUNTDOWN_GITHUB_EN_README_URL;
+        NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:u8]];
         AboutLinkHandler *handler = [[AboutLinkHandler alloc] init];
         handler.url = url;
-        NSTextView *linkView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 360, 22)];
+        NSTextView *linkView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 360, 90)];
         [linkView setEditable:NO];
         [linkView setSelectable:YES];
         [linkView setDrawsBackground:NO];
         [linkView setTextContainerInset:NSZeroSize];
+        NSFont *font = [NSFont systemFontOfSize:UI_FONT_PT_SMALL];
         NSColor *bodyColor = [NSColor textColor];
-        NSDictionary *attrs = @{
+        NSDictionary *bodyAttrs = @{
+            NSForegroundColorAttributeName: bodyColor,
+            NSFontAttributeName: font
+        };
+        NSDictionary *linkAttrs = @{
             NSLinkAttributeName: url,
             NSForegroundColorAttributeName: bodyColor,
             NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
-            NSFontAttributeName: [NSFont systemFontOfSize:13]
+            NSFontAttributeName: font
         };
         /* NSTextView 默认 linkTextAttributes 会把链接染成蓝色，需显式覆盖 */
         [linkView setLinkTextAttributes:@{
@@ -959,10 +1204,19 @@ static void mac_show_about(void)
             NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
             NSCursorAttributeName: [NSCursor pointingHandCursor]
         }];
+        NSMutableAttributedString *content = [[NSMutableAttributedString alloc] init];
+        NSString *body = mac_fmt(PT_ID_ABOUT_BODY_FMT,
+            [NSString stringWithUTF8String:PPTCOUNTDOWN_VERSION_STRING],
+            pt_nsstr(PT_ID_COPYRIGHT));
+        [content appendAttributedString:[[NSAttributedString alloc] initWithString:body
+                                                                       attributes:bodyAttrs]];
+        [content appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"
+                                                                       attributes:bodyAttrs]];
         NSString *label = [NSString stringWithFormat:@"%@%@",
             pt_nsstr(PT_ID_GITHUB_LABEL), path];
-        [[linkView textStorage] setAttributedString:
-            [[NSAttributedString alloc] initWithString:label attributes:attrs]];
+        [content appendAttributedString:[[NSAttributedString alloc] initWithString:label
+                                                                       attributes:linkAttrs]];
+        [[linkView textStorage] setAttributedString:content];
         [linkView setDelegate:handler];
         [alert setAccessoryView:linkView];
         [alert runModal];
@@ -1076,7 +1330,10 @@ static void register_hotkeys(void)
     g_exitScript = [[NSAppleScript alloc] initWithSource:exitSource];
 
     core_set_platform(&g_core_ops);
+    mac_app_paths();
+    mac_scan_langs();
     settings_defaults(&g_settings);
+    mac_load_config();
     SettingsController *sc = [[SettingsController alloc] init];
     if (![sc run]) {
         mac_cleanup();

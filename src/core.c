@@ -1,5 +1,6 @@
 #include "core.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static CorePlatform g_ops;
@@ -31,6 +32,7 @@ void settings_defaults(Settings *s)
     s->show_ext = true;
     s->font_size = FONT_MEDIUM;
     s->timer_font_size = FONT_MEDIUM;
+    s->save_config = false;
 }
 
 void core_init(TimerCore *tc, const Settings *s)
@@ -203,8 +205,13 @@ void core_format(const TimerCore *tc, char *buf, size_t len)
 
 void beepseq_start(BeepSeq *b, bool sound_on)
 {
-    if (!sound_on) { beepseq_clear(b); return; }
+    beepseq_clear(b);
+    if (!sound_on) return;
     /* 到点响 3 声「叮～」，间隔 1 秒，替代原来的 3 组 × 3 声短促蜂鸣 */
+    if (g_ops.beep_seq) {
+        g_ops.beep_seq(PT_BEEP_COUNT, PT_BEEP_INTERVAL_MS);
+        return;
+    }
     b->start_ms = core_now_ms();
     b->fired = 0;
 }
@@ -219,12 +226,13 @@ void beepseq_poll(BeepSeq *b)
 {
     if (b->fired >= PT_BEEP_COUNT) return;
     int64_t elapsed = core_now_ms() - b->start_ms;
-    while (b->fired < PT_BEEP_COUNT) {
-        int64_t offset = (int64_t)b->fired * PT_BEEP_INTERVAL_MS;
-        if (elapsed < offset) break;
-        if (g_ops.beep) g_ops.beep();
-        b->fired++;
-    }
+    if (elapsed < 0) return;
+    int target = (int)(elapsed / PT_BEEP_INTERVAL_MS);
+    if (target < b->fired) return;
+    if (target >= PT_BEEP_COUNT) target = PT_BEEP_COUNT - 1;
+    /* 每次轮询最多响一声；若主线程曾被阻塞，跳过已错过的拍点，避免连发互相打断 */
+    b->fired = target + 1;
+    if (g_ops.beep) g_ops.beep();
 }
 
 bool core_poll(TimerCore *tc, CoreDisplaySig *sig, bool *changed)
@@ -277,7 +285,8 @@ void core_serialize_settings(const Settings *s, char *buf, size_t len)
              "sound=%d\n"
              "ext=%d\n"
              "font=%d\n"
-             "tfont=%d\n",
+             "tfont=%d\n"
+             "save=%d\n",
              s->duration_min,
              s->bg[0], s->bg[1], s->bg[2],
              s->fg[0], s->fg[1], s->fg[2],
@@ -287,5 +296,92 @@ void core_serialize_settings(const Settings *s, char *buf, size_t len)
              s->sound_on ? 1 : 0,
              s->show_ext ? 1 : 0,
              (int)s->font_size,
-             (int)s->timer_font_size);
+             (int)s->timer_font_size,
+             s->save_config ? 1 : 0);
+}
+
+static bool parse_rgb(const char *val, unsigned char out[3])
+{
+    int r, g, b;
+    if (sscanf(val, "%d,%d,%d", &r, &g, &b) != 3) return false;
+    if (r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255) return false;
+    out[0] = (unsigned char)r;
+    out[1] = (unsigned char)g;
+    out[2] = (unsigned char)b;
+    return true;
+}
+
+bool core_parse_settings(const char *text, Settings *s,
+                         char *lang_out, size_t lang_len,
+                         char *langdir_out, size_t langdir_len)
+{
+    if (!text || !s) return false;
+    Settings d;
+    settings_defaults(&d);
+    if (lang_out && lang_len) lang_out[0] = 0;
+    if (langdir_out && langdir_len) langdir_out[0] = 0;
+    bool any = false;
+    char line[256];
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : strlen(p);
+        if (n >= sizeof(line)) n = sizeof(line) - 1;
+        memcpy(line, p, n);
+        line[n] = 0;
+        p = nl ? nl + 1 : p + strlen(p);
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == '\r' || line[len - 1] == ' ')) line[--len] = 0;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        const char *key = line, *val = eq + 1;
+        if (!*val) continue;
+        if (strcmp(key, "duration") == 0) {
+            int v = atoi(val);
+            if (v >= 1 && v <= 240) { d.duration_min = v; any = true; }
+        } else if (strcmp(key, "bg") == 0) {
+            if (parse_rgb(val, d.bg)) any = true;
+        } else if (strcmp(key, "fg") == 0) {
+            if (parse_rgb(val, d.fg)) any = true;
+        } else if (strcmp(key, "transparent") == 0) {
+            d.transparent_bg = (atoi(val) != 0); any = true;
+        } else if (strcmp(key, "opacity") == 0) {
+            int v = atoi(val);
+            if (v >= 0 && v <= 100) { d.opacity = v; any = true; }
+        } else if (strcmp(key, "action") == 0) {
+            int v = atoi(val);
+            if (v >= 0 && v <= 2) { d.end_action = (EndAction)v; any = true; }
+        } else if (strcmp(key, "sound") == 0) {
+            d.sound_on = (atoi(val) != 0); any = true;
+        } else if (strcmp(key, "ext") == 0) {
+            d.show_ext = (atoi(val) != 0); any = true;
+        } else if (strcmp(key, "font") == 0) {
+            int v = atoi(val);
+            if (v >= 0 && v <= 2) { d.font_size = (FontSize)v; any = true; }
+        } else if (strcmp(key, "tfont") == 0) {
+            int v = atoi(val);
+            if (v >= 0 && v <= 2) { d.timer_font_size = (FontSize)v; any = true; }
+        } else if (strcmp(key, "save") == 0) {
+            d.save_config = (atoi(val) != 0); any = true;
+        } else if (strcmp(key, "lang") == 0 && lang_out && lang_len) {
+            size_t k = 0;
+            for (const char *q = val; *q && k + 1 < lang_len; q++) {
+                if ((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') ||
+                    (*q >= '0' && *q <= '9') || *q == '_' || *q == '-')
+                    lang_out[k++] = *q;
+            }
+            lang_out[k] = 0;
+            any = true;
+        } else if (strcmp(key, "langdir") == 0 && langdir_out && langdir_len) {
+            size_t k = 0;
+            for (const char *q = val; *q && k + 1 < langdir_len; q++) {
+                if ((unsigned char)*q >= 0x20) langdir_out[k++] = *q;
+            }
+            langdir_out[k] = 0;
+            any = true;
+        }
+    }
+    if (any) *s = d;
+    return any;
 }
