@@ -781,9 +781,10 @@ static void show_about(HWND parent)
         if (!RegisterClassW(&wc)) return;
         registered = TRUE;
     }
-    Settings small = g_settings;
-    small.font_size = FONT_SMALL;
-    int px = ui_font_px_for(&small);
+    /* Windows SDK rpcndr.h 将 small 定义为类型名，避免与局部变量冲突 */
+    Settings small_settings = g_settings;
+    small_settings.font_size = FONT_SMALL;
+    int px = ui_font_px_for(&small_settings);
     g_about_font = CreateFontW(-px, 0, 0, 0, FW_NORMAL, 0, 0, 0,
                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
